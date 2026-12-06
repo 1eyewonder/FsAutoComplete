@@ -248,6 +248,33 @@ let tests state =
             "Only current-lifetime diagnostics reach the client"
         })
       testCaseAsync
+        "disabling a diagnostic source rejects its late results and preserves compiler warnings"
+        (async {
+          let sent = ResizeArray<DocumentUri * int option * int>()
+          let send uri version (values: Diagnostic[]) = async { sent.Add(uri, version, values.Length) }
+          use collection = new DiagnosticCollection(send)
+          let uri = UMX.tag "file:///analyzer-warning.fs"
+          let sibling = UMX.tag "file:///no-analyzer-warning.fs"
+          let warning = [| Unchecked.defaultof<Diagnostic> |]
+          let mutable current = true
+          do! collection.SetForAndWait(uri, "compiler", 3, warning)
+          do! collection.SetForAndWait(sibling, "compiler", 3, warning)
+          do! collection.SetForAndWaitWhen(uri, "analyzer", 3, warning, fun () -> current)
+          current <- false
+          collection.ClearSource("analyzer")
+          // An extension can finish after disable and even after a new session is enabled.
+          do! collection.SetForAndWaitWhen(uri, "analyzer", 4, warning, fun () -> current)
+          do! collection.SetForAndWait(sibling, "compiler", 2, [||])
+
+          Expect.sequenceEqual
+            sent
+            [ uri, Some 3, 1; sibling, Some 3, 1; uri, Some 3, 2; uri, Some 3, 1 ]
+            "Clear only the contributing source and file, and ignore the obsolete run"
+
+          do! collection.SetForAndWaitWhen(uri, "analyzer", 4, warning, fun () -> true)
+          Expect.equal (Seq.last sent) (uri, Some 4, 2) "A new analyzer session may publish"
+        })
+      testCaseAsync
         "versioned empty updates preserve diagnostic version ordering"
         (async {
           let verify submitEmpty uri =

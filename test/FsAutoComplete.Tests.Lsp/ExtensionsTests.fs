@@ -459,7 +459,7 @@ let analyzerTests state =
           testCaseAsync
             "can run analyzer on file"
             (async {
-              let! _server, events, _rootPath, testFilePath = server
+              let! activeServer, events, _rootPath, testFilePath = server
 
               let! diagnostics =
                 analyzerDiagnostics (System.IO.Path.GetFileName testFilePath) events
@@ -485,6 +485,42 @@ let analyzerTests state =
                 |]
 
               Expect.equal diagnostics expected "Expected a single analyzer warning about options"
+
+              let cleared =
+                Threading.Tasks.TaskCompletionSource<unit>(
+                  Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously
+                )
+
+              let mutable disabling = false
+
+              use _subscription =
+                (fileDiagnostics (Path.GetFileName testFilePath) events)
+                  .Subscribe(fun values ->
+                    if
+                      Threading.Volatile.Read(&disabling)
+                      && not (values |> Array.exists (fun d -> d.Code = Some(U2.C2 "OV001")))
+                    then
+                      cleared.TrySetResult(()) |> ignore)
+
+              let disabled: FSharpConfigRequest =
+                {
+                  FSharp =
+                    Some
+                      { defaultConfigDto with
+                          EnableAnalyzers = Some false
+                      }
+                }
+
+              Threading.Volatile.Write(&disabling, true)
+
+              do!
+                activeServer.WorkspaceDidChangeConfiguration
+                  {
+                    Settings = Ionide.LanguageServerProtocol.Server.serialize disabled
+                  }
+
+              do! cleared.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> Async.AwaitTask
+
             })
         ]
     ]

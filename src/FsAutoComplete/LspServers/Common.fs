@@ -102,7 +102,9 @@ type DiagnosticMessage =
     source: string *
     Version *
     diags: Diagnostic[] *
+    isCurrent: (unit -> bool) *
     completion: TaskCompletionSource<unit> option
+  | ClearIfPresent of source: string
   | Clear of source: string * completion: TaskCompletionSource<unit> option
 
 /// a type that handles bookkeeping for sending file diagnostics.  It will debounce calls and handle sending diagnostics via the configured function when safe
@@ -146,7 +148,8 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
               let completion =
                 match message with
                 | BeginLifetime _ -> None
-                | Add(_, _, _, _, completion)
+                | ClearIfPresent _ -> None
+                | Add(_, _, _, _, _, completion)
                 | Clear(_, completion) -> completion
 
               try
@@ -156,14 +159,22 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
                     | BeginLifetime next ->
                       floor <- next
                       return Map.empty
-                    | Add(captured, _, _, _, _) when captured < floor -> return state
-                    | Add(_, source, version, diags, _) ->
+                    | Add(captured, _, _, _, _, _) when captured < floor -> return state
+                    | Add(_, _, _, _, isCurrent, _) when not (isCurrent ()) -> return state
+                    | Add(_, source, version, diags, _, _) ->
                       match Map.tryFind source state with
                       | Some(oldVersion, _) when oldVersion > version -> return state
                       | _ ->
                         let newState = state |> Map.add source (version, diags)
                         do! send uri newState
                         return newState
+                    | ClearIfPresent source when
+                      state
+                      |> Map.tryFind source
+                      |> Option.forall (fun (_, values) -> Array.isEmpty values)
+                      ->
+                      return Map.remove source state
+                    | ClearIfPresent source
                     | Clear(source, _) ->
                       let newState = state |> Map.remove source
                       do! send uri newState
@@ -226,7 +237,7 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
     =
     if x.ClientSupportsDiagnostics then
       let mailbox, _ = getOrAddAgent fileUri
-      mailbox.Post(Add(generation, kind, version, values, None))
+      mailbox.Post(Add(generation, kind, version, values, (fun () -> true), None))
 
   member x.SetForAndWait(fileUri: DocumentUri, kind: string, version: Version, values: Diagnostic[]) =
     x.SetForAndWait(fileUri, kind, version, values, x.CurrentGeneration)
@@ -234,6 +245,17 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
   member internal x.SetForAndWait
     (fileUri: DocumentUri, kind: string, version: Version, values: Diagnostic[], generation: int64)
     =
+    x.SetForAndWaitWhen(fileUri, kind, version, values, (fun () -> true), generation)
+
+  member internal x.SetForAndWaitWhen
+    (
+      fileUri: DocumentUri,
+      kind: string,
+      version: Version,
+      values: Diagnostic[],
+      isCurrent: unit -> bool,
+      ?documentGeneration: int64
+    ) =
     async {
       if x.ClientSupportsDiagnostics then
         let completion =
@@ -244,13 +266,20 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
         use _registration =
           cts.Token.Register(fun () -> completion.TrySetCanceled(cts.Token) |> ignore)
 
-        mailbox.Post(Add(generation, kind, version, values, Some completion))
+        mailbox.Post(
+          Add(defaultArg documentGeneration x.CurrentGeneration, kind, version, values, isCurrent, Some completion)
+        )
 
         try
           do! completion.Task |> Async.AwaitTask
         with :? AggregateException as aggregate when aggregate.InnerExceptions.Count = 1 ->
           return raise aggregate.InnerException
     }
+
+  member internal x.ClearSource(kind: string) =
+    if x.ClientSupportsDiagnostics then
+      for mailbox, _ in agents.Values do
+        mailbox.Post(ClearIfPresent kind)
 
   member x.ClearFor(fileUri: DocumentUri) =
     if x.ClientSupportsDiagnostics then

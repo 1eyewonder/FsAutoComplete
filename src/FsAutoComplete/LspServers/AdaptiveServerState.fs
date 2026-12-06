@@ -509,6 +509,11 @@ type AdaptiveState
   let diagnosticCollections = new DiagnosticCollection(sendDiagnostics)
   do disposables.Add diagnosticCollections
 
+  // A result computed during a previous enable/disable cycle must not repopulate a cleared warning.
+  let mutable analyzerSession: obj = null
+  let externalAnalyzerSource = "F# Analyzers"
+
+
   let notifications =
     Event<(NotificationEvent * int64) * CancellationToken * TaskCompletionSource<bool> option>()
 
@@ -783,7 +788,9 @@ type AdaptiveState
     (compilerOptions: CompilerProjectOption)
     =
     asyncEx {
-      if config.EnableAnalyzers then
+      let session = Volatile.Read(&analyzerSession)
+
+      if config.EnableAnalyzers && not (isNull session) then
         let file = volatileFile.FileName
 
         try
@@ -841,7 +848,7 @@ type AdaptiveState
               |> Async.withCancellation progress.CancellationToken
 
             let! ct = Async.CancellationToken
-            do! publish (NotificationEvent.AnalyzerMessage(res, file, volatileFile.Version)) ct
+            do! publish (NotificationEvent.AnalyzerMessage(res, file, volatileFile.Version, session)) ct
 
             Loggers.analyzers.info (Log.setMessageI $"end analysis of {file:file}")
 
@@ -1018,11 +1025,21 @@ type AdaptiveState
             let ntf: PlainNotification = { Content = msg }
 
             do! lspClient.NotifyCancelledRequest ntf
-          | NotificationEvent.AnalyzerMessage(messages, file, version) ->
+          | NotificationEvent.AnalyzerMessage(messages, file, version, session) ->
             let uri = Path.LocalPathToUri file
 
+            let publish values =
+              diagnosticCollections.SetForAndWaitWhen(
+                uri,
+                externalAnalyzerSource,
+                version,
+                values,
+                (fun () -> obj.ReferenceEquals(Volatile.Read(&analyzerSession), session)),
+                generation
+              )
+
             match messages with
-            | [||] -> do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, [||], generation)
+            | [||] -> do! publish [||]
             | messages ->
               let diags =
                 messages
@@ -1061,7 +1078,7 @@ type AdaptiveState
                     Data = fixes
                   })
 
-              do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, diags, generation)
+              do! publish diags
           | NotificationEvent.TestDetected(file, tests) ->
             let rec map
               (r: TestAdapter.TestAdapterEntry<FSharp.Compiler.Text.range>)
@@ -3026,7 +3043,15 @@ type AdaptiveState
 
   member x.Config
     with get () = AVal.force config
-    and set v = transact (fun () -> config.Value <- v)
+    and set v =
+      transact (fun () ->
+        if config.Value.EnableAnalyzers <> v.EnableAnalyzers then
+          Volatile.Write(&analyzerSession, if v.EnableAnalyzers then obj () else null)
+
+          if not v.EnableAnalyzers then
+            diagnosticCollections.ClearSource(externalAnalyzerSource)
+
+        config.Value <- v)
 
   member x.LoadAnalyzers() =
     transact
