@@ -246,22 +246,23 @@ module AMap =
       let old = reader.State
       let ops = reader.GetChanges t |> HashMapDelta.toHashMap
 
+      let detach key (previous: aval<'b>) =
+        let wasLast, remaining = MultiSetMap.remove previous key targets
+        targets <- remaining
+
+        if wasLast then
+          previous.Outputs.Remove x |> ignore
+
       let setOps, removeOps =
         ((HashMap.empty, HashMap.empty), ops)
         ||> HashMap.fold (fun (sets, rems) i op ->
           dirty <- HashMap.remove i dirty
 
-          cache <-
-            match HashMap.tryRemove i cache with
-            | Some(o, remainingCache) ->
-              let rem, rest = MultiSetMap.remove o i targets
-              targets <- rest
-
-              if rem then
-                o.Outputs.Remove x |> ignore
-
-              remainingCache
-            | None -> cache
+          match HashMap.tryRemove i cache with
+          | Some(previous, rest) ->
+            cache <- rest
+            detach i previous
+          | None -> ()
 
           match op with
           | Set v -> HashMap.add i v sets, rems
@@ -278,8 +279,15 @@ module AMap =
           | None -> s)
 
       for i, k in mapping setOps do
-        cache <- HashMap.add i k cache
         let v = k.GetValue t
+
+        // Dependency-only reloads and extra projects returned by the loader can replace
+        // a target outside the input delta. Keep the last working target if evaluation throws.
+        match HashMap.tryFind i cache with
+        | Some previous when not (obj.ReferenceEquals(previous, k)) -> detach i previous
+        | _ -> ()
+
+        cache <- HashMap.add i k cache
         targets <- MultiSetMap.add k i targets
         changes <- HashMap.add i (Set v) changes
 
