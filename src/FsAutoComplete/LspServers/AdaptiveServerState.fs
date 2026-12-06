@@ -584,14 +584,14 @@ type AdaptiveState
   let typecheckLimit =
     Math.Max(1.0, Math.Floor(float Environment.ProcessorCount * 0.75)) |> int
 
-  let dependentCheckSlots =
-    let limit =
-      DependentCheckConcurrency.resolve
-        useTransparentCompiler
-        typecheckLimit
-        (Environment.GetEnvironmentVariable "FSAC_DEPENDENT_CHECK_CONCURRENCY")
+  let dependentCheckLimits =
+    DependentCheckConcurrency.resolve
+      useTransparentCompiler
+      typecheckLimit
+      (Environment.GetEnvironmentVariable "FSAC_DEPENDENT_CHECK_CONCURRENCY")
 
-    new SemaphoreSlim(limit, limit)
+  let dependentCheckSlots =
+    new SemaphoreSlim(dependentCheckLimits.ServerSlots, dependentCheckLimits.ServerSlots)
 
   let typecheckLocker = new SemaphoreSlim(typecheckLimit, typecheckLimit)
 
@@ -2948,7 +2948,9 @@ type AdaptiveState
 
       try
         for group in dependentCheckBatches innerChecks do
-          do! group |> Array.map checkFile |> Async.parallel75 |> Async.Ignore<unit array>
+          do!
+            Async.Parallel(Array.map checkFile group, dependentCheckLimits.WorkersPerSave)
+            |> Async.Ignore<unit array>
       with :? OperationCanceledException ->
         // The root file changed again or the user cancelled the progress report.
         logger.debug (

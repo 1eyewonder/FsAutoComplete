@@ -7,11 +7,24 @@ open System.Threading.Tasks
 open FsAutoComplete.Logging
 
 module internal DependentCheckConcurrency =
+  type Limits =
+    {
+      ServerSlots: int
+      WorkersPerSave: int
+    }
+
   let resolve useTransparentCompiler typecheckLimit (configured: string) =
-    match Int32.TryParse(configured) with
-    | true, value when value > 0 -> value
-    | _ when useTransparentCompiler -> typecheckLimit
-    | _ -> min 2 typecheckLimit
+    let slots =
+      match Int32.TryParse(configured) with
+      | true, value when value > 0 -> value
+      | _ when useTransparentCompiler -> typecheckLimit
+      | _ -> min 2 typecheckLimit
+
+    // A single save should not queue more workers at the shared semaphore than can make progress.
+    {
+      ServerSlots = slots
+      WorkersPerSave = min typecheckLimit slots
+    }
 
 type internal DependentCheckBatch =
   inherit IDisposable

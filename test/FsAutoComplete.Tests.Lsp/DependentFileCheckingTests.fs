@@ -63,7 +63,7 @@ let private overlappingSaves () =
     "Overlapping saves"
     [
       testCase "Default save concurrency respects the compiler and available check workers" (fun () ->
-        let limit = DependentCheckConcurrency.resolve
+        let limit compiler cpu configured = (DependentCheckConcurrency.resolve compiler cpu configured).ServerSlots
         Expect.equal (limit false 18 null) 2 "Bound BackgroundCompiler peak memory"
         Expect.equal (limit true 18 null) 18 "Keep TransparentCompiler's existing parallelism"
         Expect.equal (limit false 1 null) 1 "Respect the available check budget on a small host"
@@ -72,6 +72,15 @@ let private overlappingSaves () =
         Expect.equal (limit true 18 "invalid") 18 "An invalid override uses the compiler default"
         Expect.equal (limit false 18 "4") 4 "An explicit study limit overrides the default"
         Expect.equal (limit true 18 "4") 4 "The override also applies to TransparentCompiler")
+
+      testCase "One save limits how many workers it queues at the server semaphore" (fun () ->
+        let workers compiler cpu configured =
+          (DependentCheckConcurrency.resolve compiler cpu configured).WorkersPerSave
+
+        Expect.equal (workers false 18 null) 2 "Two BackgroundCompiler workers submit to the shared gate"
+        Expect.equal (workers true 18 null) 18 "Keep the TransparentCompiler worker budget"
+        Expect.equal (workers true 18 "1") 1 "A smaller explicit limit also reduces the queue"
+        Expect.equal (workers false 2 "7") 2 "An override can span saves without raising one save's CPU budget")
 
       testCase "A late save cannot supersede a newer completed check" (fun () ->
         let admission = DependentCheckAdmission()
