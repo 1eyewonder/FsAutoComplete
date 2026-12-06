@@ -100,6 +100,44 @@ let tests createLoader sourceTextFactory transparent =
       let! loaded = server.FSharpWorkspaceLoad request
       Expect.isOk loaded "The explicit workspace load succeeds"
       let report = loader.Reports |> Array.exactlyOne
+
+      if not transparent then
+        let expected = FCS.mapManyOptions report.Returned |> Seq.toArray
+
+        let actual =
+          FsAutoComplete.Lsp.BackgroundProjectOptions.mapMany report.Returned
+          |> Seq.toArray
+
+        Expect.isTrue
+          (report.Returned
+           |> List.exists (fun p -> not p.AllItems.IsEmpty && not p.AllProperties.IsEmpty))
+          "Fixture includes evaluated MSBuild metadata"
+
+        let compilerInputs (p: FSharp.Compiler.CodeAnalysis.FSharpProjectOptions) =
+          p.ProjectFileName,
+          p.ProjectId,
+          p.SourceFiles,
+          p.OtherOptions,
+          p.LoadTime,
+          (p.ReferencedProjects |> Array.map _.OutputFile)
+
+        Expect.equal
+          (Array.map compilerInputs actual)
+          (Array.map compilerInputs expected)
+          "Compiler inputs and reference order match the full-metadata conversion"
+
+        for project in actual do
+          for reference in project.ReferencedProjects do
+            match reference with
+            | FSharp.Compiler.CodeAnalysis.FSharpReferencedProject.FSharpReference(_, dependency) ->
+              let root =
+                actual |> Array.find (fun p -> p.ProjectFileName = dependency.ProjectFileName)
+
+              Expect.isTrue
+                (obj.ReferenceEquals(root, dependency))
+                "Direct and transitive references reuse the mapped project"
+            | _ -> ()
+
       let relative p = Path.GetRelativePath(root, physical p)
 
       let contexts =

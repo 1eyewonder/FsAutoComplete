@@ -32,6 +32,9 @@ type AdaptiveWorkspaceChosen =
   | Projs of amap<string<LocalPath>, DateTime>
   | NotChosen
 
+module internal BackgroundProjectOptions =
+  val mapMany: projects: Types.ProjectOptions list -> FSharpProjectOptions seq
+
 [<CustomEquality; NoComparison>]
 type LoadedProject =
   {

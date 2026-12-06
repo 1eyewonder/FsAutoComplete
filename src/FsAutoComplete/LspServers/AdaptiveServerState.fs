@@ -147,6 +147,19 @@ type AdaptiveWorkspaceChosen =
 
 
 
+module internal BackgroundProjectOptions =
+  let mapMany (projects: Types.ProjectOptions list) =
+    // ProjInfo keys its conversion cache by the whole record. These MSBuild evaluation maps
+    // are unused by the compiler conversion and can be much larger than the compiler inputs.
+    projects
+    |> List.map (fun p ->
+      { p with
+          AllItems = Map.empty
+          AllProperties = Map.empty
+      })
+    |> FCS.mapManyOptions
+
+
 [<CustomEquality; NoComparison>]
 type LoadedProject =
   {
@@ -1356,7 +1369,7 @@ type AdaptiveState
 
   let createOptions useBuiltProjectReferences projectOptions =
     let projectOptions = HashMap.toValueList projectOptions
-    let fsharpOptions = projectOptions |> FCS.mapManyOptions |> Seq.toList
+    let fsharpOptions = projectOptions |> BackgroundProjectOptions.mapMany |> Seq.toList
 
     // FCS uses project IDs and stamps as cache keys. A referenced project must have the same
     // options whether it is checked directly or reached through another project.
