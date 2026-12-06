@@ -130,7 +130,7 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
       MailboxProcessor<DiagnosticMessage> * CancellationTokenSource
      >()
 
-  let rec agentFor (uri: DocumentUri) (cts: CancellationTokenSource) =
+  let agentFor (uri: DocumentUri) (cts: CancellationTokenSource) =
     let logger = LogProvider.getLoggerByName $"Diagnostics/{uri}"
 
     let mailbox =
@@ -139,9 +139,8 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
           async {
             let mutable state = Map.empty
             let mutable floor = 0L
-            let mutable running = true
 
-            while running do
+            while true do
               let! message = inbox.Receive()
 
               let completion =
@@ -174,7 +173,7 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
                 state <- newState
                 completion |> Option.iter (fun value -> value.TrySetResult() |> ignore)
               with ex ->
-                replaceAgent uri (inbox, cts)
+                // Keep the last delivered state and continue processing queued updates.
                 completion |> Option.iter (fun value -> value.TrySetException ex |> ignore)
 
                 logger.error (
@@ -183,20 +182,11 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
                   >> Log.addContext "message" ex.Message
                 )
 
-                cts.Cancel()
-                running <- false
           }),
         cts.Token
       )
 
     mailbox
-
-  and replaceAgent fileUri failedAgent =
-    let replacementCts = new CancellationTokenSource()
-    let replacementAgent = agentFor fileUri replacementCts, replacementCts
-
-    if not (agents.TryUpdate(fileUri, replacementAgent, failedAgent)) then
-      replacementCts.Cancel()
 
   let getOrAddAgent fileUri =
     agents.GetOrAdd(

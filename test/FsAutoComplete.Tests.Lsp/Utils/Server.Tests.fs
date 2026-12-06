@@ -101,6 +101,63 @@ let tests state =
           | Choice1Of3() -> failtest "Expected cancellation"
         })
       testCaseAsync
+        "retry preserves other diagnostic sources and rejects delayed versions"
+        (async {
+          let item code column : Diagnostic =
+            let start = { Line = 1u; Character = column }
+
+            {
+              Range =
+                {
+                  Start = start
+                  End = { start with Character = column + 1u }
+                }
+              Severity = Some DiagnosticSeverity.Error
+              Code = Some(U2.C2 code)
+              Source = Some "test"
+              Message = code
+              RelatedInformation = None
+              Tags = None
+              Data = None
+              CodeDescription = None
+            }
+
+          let compiler = item "FS0039" 4u
+          let analyzer = item "AN0001" 7u
+          let sent = ResizeArray<int option * Diagnostic array>()
+          let failure = InvalidOperationException "reject one publication"
+          let mutable attempts = 0
+
+          let send _ version values =
+            async {
+              attempts <- attempts + 1
+
+              if attempts = 2 then
+                raise failure
+
+              sent.Add(version, values)
+            }
+
+          use collection = new DiagnosticCollection(send)
+          let uri = UMX.tag "file:///multiple-sources.fs"
+          do! collection.SetForAndWait(uri, "compiler", 10, [| compiler |])
+
+          let! rejected =
+            collection.SetForAndWait(uri, "analyzer", 11, [| analyzer |]) |> Async.Catch
+
+          match rejected with
+          | Choice2Of2 e -> Expect.isTrue (Object.ReferenceEquals(e, failure)) "The failed sender is observable"
+          | _ -> failtest "The rejected publication was acknowledged"
+
+          do! collection.SetForAndWait(uri, "analyzer", 11, [| analyzer |])
+          do! collection.SetForAndWait(uri, "compiler", 9, [||])
+
+          Expect.sequenceEqual
+            sent
+            [ Some 10, [| compiler |]; Some 11, [| analyzer; compiler |] ]
+            "The retry preserves codes and ranges and the delayed version produces no publication"
+        })
+      testCaseAsync
         "acknowledged diagnostic update returns the send failure"
         (async {
           let failure = InvalidOperationException "diagnostic send failed"
@@ -131,7 +188,7 @@ let tests state =
 
           let! secondCompleted = secondCompletion |> completesWithin acknowledgedWaitTimeout
 
-          Expect.isTrue secondCompleted "The replacement diagnostics agent must process the next update"
+          Expect.isTrue secondCompleted "The diagnostics agent must process the next update"
 
           match secondCompletion.Result with
           | Choice1Of3() -> ()
