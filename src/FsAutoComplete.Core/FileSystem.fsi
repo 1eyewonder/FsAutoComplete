@@ -116,6 +116,7 @@ type RoslynSourceTextFactory =
 type VolatileFile =
   {
     LastTouched: DateTime
+    DocumentGeneration: int64
     Source: IFSACSourceText
     Version: int
   }

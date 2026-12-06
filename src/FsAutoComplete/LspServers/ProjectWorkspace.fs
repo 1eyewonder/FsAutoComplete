@@ -153,12 +153,12 @@ module Snapshots =
 
   let private createFSharpFileSnapshotInMemory (v: VolatileFile) =
     let file = UMX.untag v.FileName
-    // Use LastTouched instead of Version because we're using that in the onDisk version
-    // it's useful for keeping the cache consistent in FCS so when someone opens a file we don't need to re-issue type-checks
-    let version = v.LastTouched.Ticks
+    // An editor can reopen with unsaved text and restart its LSP version at one.
+    // The on-disk timestamp alone would reuse a snapshot containing different source.
+    let version = $"{v.DocumentGeneration}:{v.Version}:{v.LastTouched.Ticks}"
     let getSource () = v.Source :> ISourceTextNew |> Task.FromResult
 
-    ProjectSnapshot.FSharpFileSnapshot.Create(file, string version, getSource)
+    ProjectSnapshot.FSharpFileSnapshot.Create(file, version, getSource)
 
   let private createReferenceOnDisk path : aval<ProjectSnapshot.ReferenceOnDisk> =
     aval {

@@ -510,12 +510,13 @@ type AdaptiveState
   do disposables.Add diagnosticCollections
 
   let notifications =
-    Event<NotificationEvent * CancellationToken * TaskCompletionSource<bool> option>()
+    Event<(NotificationEvent * int64) * CancellationToken * TaskCompletionSource<bool> option>()
 
-  let triggerNotification notification ct = notifications.Trigger(notification, ct, None)
+  let triggerNotification notification ct =
+    notifications.Trigger((notification, diagnosticCollections.CurrentGeneration), ct, None)
 
-  let triggerNotificationAndWait =
-    AcknowledgedNotification.triggerAndWait notifications
+  let triggerNotificationAndWait generation notification ct =
+    AcknowledgedNotification.triggerAndWait notifications (notification, generation) ct
 
   do
     workspaceLoader.Notifications.Subscribe(fun n ->
@@ -855,7 +856,9 @@ type AdaptiveState
 
 
 
-  let handleCommandEvents (n: NotificationEvent, ct: CancellationToken, completion: TaskCompletionSource<bool> option) =
+  let handleCommandEvents
+    ((n: NotificationEvent, generation), ct: CancellationToken, completion: TaskCompletionSource<bool> option)
+    =
     try
       async {
 
@@ -884,7 +887,7 @@ type AdaptiveState
           | NotificationEvent.ParseError(errors, file, version) ->
             let uri = Path.LocalPathToUri file
             let diags = errors |> Array.map fcsErrorToDiagnostic
-            do! diagnosticCollections.SetForAndWait(uri, "F# Compiler", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, "F# Compiler", version, diags, generation)
 
           | NotificationEvent.UnusedOpens(file, opens, version) ->
             let uri = Path.LocalPathToUri file
@@ -904,7 +907,7 @@ type AdaptiveState
                   CodeDescription = None
                 })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# Unused opens", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, "F# Unused opens", version, diags, generation)
 
           | NotificationEvent.UnusedDeclarations(file, decls, version) ->
             let uri = Path.LocalPathToUri file
@@ -924,7 +927,7 @@ type AdaptiveState
                   CodeDescription = None
                 })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# Unused declarations", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, "F# Unused declarations", version, diags, generation)
 
           | NotificationEvent.SimplifyNames(file, decls, version) ->
             let uri = Path.LocalPathToUri file
@@ -950,7 +953,7 @@ type AdaptiveState
                       CodeDescription = None
                     })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# simplify names", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, "F# simplify names", version, diags, generation)
 
           | NotificationEvent.UnnecessaryParentheses(file, ranges, version) ->
             let uri = Path.LocalPathToUri file
@@ -970,7 +973,7 @@ type AdaptiveState
                   CodeDescription = None
                 })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# unnecessary parentheses", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, "F# unnecessary parentheses", version, diags, generation)
 
           // | NotificationEvent.Lint (file, warnings) ->
           //     let uri = Path.LocalPathToUri file
@@ -1019,7 +1022,7 @@ type AdaptiveState
             let uri = Path.LocalPathToUri file
 
             match messages with
-            | [||] -> do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, [||])
+            | [||] -> do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, [||], generation)
             | messages ->
               let diags =
                 messages
@@ -1058,7 +1061,7 @@ type AdaptiveState
                     Data = fixes
                   })
 
-              do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, diags)
+              do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, diags, generation)
           | NotificationEvent.TestDetected(file, tests) ->
             let rec map
               (r: TestAdapter.TestAdapterEntry<FSharp.Compiler.Text.range>)
@@ -1107,13 +1110,14 @@ type AdaptiveState
     AdaptiveFile.GetLastWriteTimeUtc(UMX.untag filePath)
     |> AVal.map (fun writeTime -> filePath, writeTime)
 
-  let createVolatileFileFromDisk lastTouched (file: string<LocalPath>) =
+  let createVolatileFileFromDisk generation lastTouched (file: string<LocalPath>) =
     async {
       if File.Exists(UMX.untag file) then
         let! source = SourceTextFactory.readFile file sourceTextFactory
 
         return
           {
+            DocumentGeneration = generation
             LastTouched = lastTouched
             Source = source
             Version = 0
@@ -1122,6 +1126,7 @@ type AdaptiveState
       else // When a user does "File -> New Text File -> Select a language -> F#" without saving, the file won't exist
         return
           {
+            DocumentGeneration = generation
             LastTouched = DateTime.UtcNow
             Source = sourceTextFactory.Create(file, "")
             Version = 0
@@ -1507,7 +1512,8 @@ type AdaptiveState
 
         let publish notification ct =
           async {
-            let! delivered = triggerNotificationAndWait notification ct
+            let! delivered =
+              triggerNotificationAndWait checkedFile.VolatileFile.DocumentGeneration notification ct
 
             if not delivered then
               Volatile.Write(&analyzerDiagnosticsPublished, false)
@@ -1648,6 +1654,8 @@ type AdaptiveState
   let forceFindOpenFileOrRead file =
     asyncOption {
 
+      let generation = diagnosticCollections.CurrentGeneration
+
       match findFileInOpenFiles file |> AVal.force with
       | Some s -> return s
       | None ->
@@ -1660,7 +1668,7 @@ type AdaptiveState
 
           let lastTouched = File.getLastWriteTimeOrDefaultNow file
 
-          return! createVolatileFileFromDisk lastTouched file
+          return! createVolatileFileFromDisk generation lastTouched file
 
         with e ->
           logger.warn (
@@ -1799,7 +1807,8 @@ type AdaptiveState
                   Path.LocalPathToUri filePath,
                   "F# Script Project Options",
                   file.Version,
-                  diags
+                  diags,
+                  file.DocumentGeneration
                 )
 
                 let projectOptions: Types.ProjectOptions =
@@ -1888,7 +1897,9 @@ type AdaptiveState
         |> AMap.map (fun file proj ->
           asyncAVal {
             let! lastTouched = AdaptiveFile.GetLastWriteTimeUtc(UMX.untag file)
-            let! vFile = createVolatileFileFromDisk lastTouched file
+
+            let! vFile =
+              createVolatileFileFromDisk diagnosticCollections.CurrentGeneration lastTouched file
 
             return vFile, Ok proj
           })
@@ -2107,7 +2118,10 @@ type AdaptiveState
             e.Severity, e.ErrorNumber, e.StartLine, e.StartColumn, e.EndLine, e.EndColumn, e.Message)
 
         let! delivered =
-          triggerNotificationAndWait (NotificationEvent.ParseError(errors, file.Source.FileName, file.Version)) ct
+          triggerNotificationAndWait
+            file.DocumentGeneration
+            (NotificationEvent.ParseError(errors, file.Source.FileName, file.Version))
+            ct
 
         return
           Ok
@@ -2349,7 +2363,8 @@ type AdaptiveState
               // inside this operation so the workspace index releases them after extracting declarations.
               return!
                 async {
-                  let! file = createVolatileFileFromDisk touched path
+                  let! file =
+                    createVolatileFileFromDisk diagnosticCollections.CurrentGeneration touched path
 
                   let! result =
                     checker.ParseFile(path, file.Source, options, cache = false)
@@ -2763,6 +2778,7 @@ type AdaptiveState
   let forgetDocument (uri: DocumentUri) =
     async {
       let filePath = uri |> Path.FileUriToLocalPath |> Utils.normalizePath
+      let uri = Path.LocalPathToUri filePath
 
       let doesNotExist (file: string<LocalPath>) = not (File.Exists(UMX.untag file))
 
@@ -2813,6 +2829,8 @@ type AdaptiveState
         dependentCheckAdmission.CommitFileChange(
           UMX.untag filePath,
           fun () ->
+            diagnosticCollections.BeginDocumentLifetime(uri) |> ignore
+
             transact (fun () ->
               openFiles.Remove filePath |> ignore<bool>
               textChanges.Remove filePath |> ignore<bool>)
@@ -3045,7 +3063,17 @@ type AdaptiveState
         let file = VolatileFile.Create(sourceTextFactory.Create(filePath, text), version)
 
         let _, previous =
-          dependentCheckAdmission.CommitFileChange(UMX.untag filePath, fun () -> updateOpenFiles file)
+          dependentCheckAdmission.CommitFileChange(
+            UMX.untag filePath,
+            fun () ->
+              let generation =
+                diagnosticCollections.BeginDocumentLifetime(Path.LocalPathToUri filePath)
+
+              updateOpenFiles
+                { file with
+                    DocumentGeneration = generation
+                }
+          )
 
         previous |> Option.iter (cancelToken filePath file.Version)
 

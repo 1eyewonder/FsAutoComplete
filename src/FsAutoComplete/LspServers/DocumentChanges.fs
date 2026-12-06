@@ -22,13 +22,23 @@ let private applyMessage
   (file, message.ContentChanges)
   ||> Array.fold (fun text change ->
     match change with
-    | U2.C2 replacement -> VolatileFile.Create(factory.Create(filePath, replacement.Text), version, touched)
+    | U2.C2 replacement ->
+      { file with
+          Source = factory.Create(filePath, replacement.Text)
+          Version = version
+          LastTouched = touched
+      }
     | U2.C1 edit ->
       let range = protocolRangeToRange (UMX.untag filePath) edit.Range
 
       try
         match text.Source.ModifyText(range, edit.Text) with
-        | Ok source -> VolatileFile.Create(source, version, touched)
+        | Ok source ->
+          { file with
+              Source = source
+              Version = version
+              LastTouched = touched
+          }
         | Error message ->
           onFailure ()
 

@@ -801,59 +801,102 @@ let tests state =
         testList
           $"CrossProject-{tfm}"
           [
-            serverTestListForPreparedProjects
-              "closed dependent"
-              state
-              defaultConfigDto
-              (Some crossProject)
-              (fun server ->
-                [
-                  testCaseAsync
-                    "Saving and repairing a public signature updates diagnostics in a closed dependent"
-                    (async {
-                      let! aDoc, initial = Server.openDocument aFile server
-                      use aDoc = aDoc
-                      Expect.isEmpty initial "The original library compiles"
-                      let original = File.ReadAllText aDoc.FilePath
+            for previouslyOpen in [ false; true ] do
+              serverTestListForPreparedProjects
+                (if previouslyOpen then
+                   "previously open dependent"
+                 else
+                   "closed dependent")
+                state
+                defaultConfigDto
+                (Some crossProject)
+                (fun server ->
+                  [
+                    testCaseAsync
+                      "Saving and repairing a public signature updates diagnostics in a closed dependent"
+                      (async {
+                        let! aDoc, initial = Server.openDocument aFile server
+                        use aDoc = aDoc
+                        Expect.isEmpty initial "The original library compiles"
 
-                      let reports = Collections.Concurrent.ConcurrentQueue<Diagnostic array>()
-                      let diagnostics = aDoc.Server.Events |> fileDiagnostics (Path.GetFileName bFile)
-                      use _subscription = diagnostics |> Observable.subscribe reports.Enqueue
+                        if previouslyOpen then
+                          let! dependent, diagnostics = Server.openDocument bFile server
+                          Expect.isEmpty diagnostics "The dependent starts clean in the editor"
+                          do! Document.close dependent
 
-                      let saveAndGetDependentDiagnostics text =
-                        async {
+                        let original = File.ReadAllText aDoc.FilePath
+
+                        let reports = Collections.Concurrent.ConcurrentQueue<Diagnostic array>()
+                        let diagnostics = aDoc.Server.Events |> fileDiagnostics (Path.GetFileName bFile)
+                        use _subscription = diagnostics |> Observable.subscribe reports.Enqueue
+
+                        let saveAndGetDependentDiagnostics text =
+                          async {
+                            let before = reports.Count
+                            let! rootDiagnostics = Document.saveText text aDoc
+                            Expect.isEmpty rootDiagnostics "The library compiles after saving"
+                            let after = reports.ToArray()
+
+                            Expect.isGreaterThan
+                              after.Length
+                              before
+                              "The save publishes fresh diagnostics for the closed file"
+
+                            return Array.last after
+                          }
+
+                        let! broken =
+                          saveAndGetDependentDiagnostics
+                            "namespace Library1\n\nmodule Say =\n    let hello (_: int) = ()\n"
+
+                        Expect.isTrue
+                          (broken
+                           |> Array.exists (fun d ->
+                             d.Source = Some "F# Compiler"
+                             && d.Code = Some(U2.C1 1)
+                             && d.Range.Start.Line = 3u))
+                          "The call with a string argument reports a type mismatch"
+
+                        let! repaired = saveAndGetDependentDiagnostics original
+
+                        Expect.isEmpty
+                          (repaired |> Array.filter (fun d -> d.Source = Some "F# Compiler"))
+                          "Restoring the original signature clears the dependent's compiler diagnostics"
+
+                        if previouslyOpen then
+                          let uri = Uri(Path.Combine(crossProject, bFile)).AbsoluteUri
                           let before = reports.Count
-                          let! rootDiagnostics = Document.saveText text aDoc
-                          Expect.isEmpty rootDiagnostics "The library compiles after saving"
-                          let after = reports.ToArray()
 
-                          Expect.isGreaterThan
-                            after.Length
-                            before
-                            "The save publishes fresh diagnostics for the closed file"
+                          do!
+                            aDoc.Server.Server.TextDocumentDidOpen
+                              {
+                                TextDocument =
+                                  {
+                                    Uri = uri
+                                    LanguageId = "fsharp"
+                                    Version = 1
+                                    Text = "module B\nlet value = missingOnReopen\n"
+                                  }
+                              }
 
-                          return Array.last after
-                        }
+                          try
+                            Expect.isGreaterThan reports.Count before "The reopened editor receives new diagnostics"
 
-                      let! broken =
-                        saveAndGetDependentDiagnostics
-                          "namespace Library1\n\nmodule Say =\n    let hello (_: int) = ()\n"
+                            Expect.isTrue
+                              (reports.ToArray()
+                               |> Array.last
+                               |> Array.exists (fun d ->
+                                 d.Code = Some(U2.C1 39)
+                                 && d.Range.Start.Line = 1u
+                                 && d.Range.Start.Character = 12u
+                                 && d.Range.End.Character = 27u))
+                              "The reopened version one uses its unsaved text"
+                          finally
+                            aDoc.Server.Server.TextDocumentDidClose { TextDocument = { Uri = uri } }
+                            |> Async.RunSynchronously
 
-                      Expect.isTrue
-                        (broken
-                         |> Array.exists (fun d ->
-                           d.Source = Some "F# Compiler"
-                           && d.Code = Some(U2.C1 1)
-                           && d.Range.Start.Line = 3u))
-                        "The call with a string argument reports a type mismatch"
-
-                      let! repaired = saveAndGetDependentDiagnostics original
-
-                      Expect.isEmpty
-                        (repaired |> Array.filter (fun d -> d.Source = Some "F# Compiler"))
-                        "Restoring the original signature clears the dependent's compiler diagnostics"
-                    })
-                ])
+                      })
+                  ])
             serverTestListForPreparedProjects "single" state defaultConfigDto (Some crossProject) (fun server ->
               [
                 testCaseAsync

@@ -96,7 +96,13 @@ module AcknowledgedNotification =
 
 
 type DiagnosticMessage =
-  | Add of source: string * Version * diags: Diagnostic[] * completion: TaskCompletionSource<unit> option
+  | BeginLifetime of generation: int64
+  | Add of
+    generation: int64 *
+    source: string *
+    Version *
+    diags: Diagnostic[] *
+    completion: TaskCompletionSource<unit> option
   | Clear of source: string * completion: TaskCompletionSource<unit> option
 
 /// a type that handles bookkeeping for sending file diagnostics.  It will debounce calls and handle sending diagnostics via the configured function when safe
@@ -116,6 +122,8 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
 
     sendDiagnostics uri maxVersion allDiags
 
+  let mutable generation = 0L
+
   let agents =
     System.Collections.Concurrent.ConcurrentDictionary<
       DocumentUri,
@@ -130,6 +138,7 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
         (fun inbox ->
           async {
             let mutable state = Map.empty
+            let mutable floor = 0L
             let mutable running = true
 
             while running do
@@ -137,14 +146,19 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
 
               let completion =
                 match message with
-                | Add(_, _, _, completion)
+                | BeginLifetime _ -> None
+                | Add(_, _, _, _, completion)
                 | Clear(_, completion) -> completion
 
               try
                 let! newState =
                   async {
                     match message with
-                    | Add(source, version, diags, _) ->
+                    | BeginLifetime next ->
+                      floor <- next
+                      return Map.empty
+                    | Add(captured, _, _, _, _) when captured < floor -> return state
+                    | Add(_, source, version, diags, _) ->
                       match Map.tryFind source state with
                       | Some(oldVersion, _) when oldVersion > version -> return state
                       | _ ->
@@ -201,12 +215,35 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
   /// If false, no diagnostics will be collected or sent to the client
   member val ClientSupportsDiagnostics = true with get, set
 
-  member x.SetFor(fileUri: DocumentUri, kind: string, version: Version, values: Diagnostic[]) =
+  // A snapshot taken before this URI was closed or reopened may finish after the new check.
+  // Queue the boundary with publications so a delayed result cannot reinstate an old version floor.
+  member internal _.CurrentGeneration = Volatile.Read(&generation)
+
+  member internal x.BeginDocumentLifetime(fileUri: DocumentUri) =
+    let next = Interlocked.Increment(&generation)
+
     if x.ClientSupportsDiagnostics then
       let mailbox, _ = getOrAddAgent fileUri
-      mailbox.Post(Add(kind, version, values, None))
+      mailbox.Post(BeginLifetime next)
+
+    next
+
+  member x.SetFor(fileUri: DocumentUri, kind: string, version: Version, values: Diagnostic[]) =
+    x.SetFor(fileUri, kind, version, values, x.CurrentGeneration)
+
+  member internal x.SetFor
+    (fileUri: DocumentUri, kind: string, version: Version, values: Diagnostic[], generation: int64)
+    =
+    if x.ClientSupportsDiagnostics then
+      let mailbox, _ = getOrAddAgent fileUri
+      mailbox.Post(Add(generation, kind, version, values, None))
 
   member x.SetForAndWait(fileUri: DocumentUri, kind: string, version: Version, values: Diagnostic[]) =
+    x.SetForAndWait(fileUri, kind, version, values, x.CurrentGeneration)
+
+  member internal x.SetForAndWait
+    (fileUri: DocumentUri, kind: string, version: Version, values: Diagnostic[], generation: int64)
+    =
     async {
       if x.ClientSupportsDiagnostics then
         let completion =
@@ -217,7 +254,7 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
         use _registration =
           cts.Token.Register(fun () -> completion.TrySetCanceled(cts.Token) |> ignore)
 
-        mailbox.Post(Add(kind, version, values, Some completion))
+        mailbox.Post(Add(generation, kind, version, values, Some completion))
 
         try
           do! completion.Task |> Async.AwaitTask

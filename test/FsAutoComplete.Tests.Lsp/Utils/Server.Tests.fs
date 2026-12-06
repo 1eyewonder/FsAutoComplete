@@ -165,6 +165,32 @@ let tests state =
           Expect.equal count 1002 "Every accepted update and the clear should publish once"
         })
       testCaseAsync
+        "disk and reopened diagnostics reject results from earlier document lifetimes"
+        (async {
+          let sent = ResizeArray<int option * int>()
+          let send _ version (values: Diagnostic[]) = async { sent.Add(version, values.Length) }
+          use collection = new DiagnosticCollection(send)
+          let uri = UMX.tag "file:///document-lifetime.fs"
+          let error = [| Unchecked.defaultof<Diagnostic> |]
+          let publish generation version items = collection.SetForAndWait(uri, "compiler", version, items, generation)
+
+          let first = collection.BeginDocumentLifetime(uri)
+          do! publish first 5 [||]
+          let disk = collection.BeginDocumentLifetime(uri)
+          do! publish disk 0 error
+          do! publish first 6 [||]
+          do! publish disk 0 [||]
+          let reopened = collection.BeginDocumentLifetime(uri)
+          do! publish reopened 1 error
+          do! publish first 7 [||]
+          do! publish disk 0 [||]
+
+          Expect.sequenceEqual
+            sent
+            [ Some 5, 0; Some 0, 1; Some 0, 0; Some 1, 1 ]
+            "Only current-lifetime diagnostics reach the client"
+        })
+      testCaseAsync
         "versioned empty updates preserve diagnostic version ordering"
         (async {
           let verify submitEmpty uri =

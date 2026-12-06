@@ -449,6 +449,7 @@ type RoslynSourceTextFactory() =
 type VolatileFile =
   {
     LastTouched: DateTime
+    DocumentGeneration: int64
     Source: IFSACSourceText
     Version: int
   }
@@ -478,6 +479,7 @@ type VolatileFile =
       Source = source
       Version = version
       LastTouched = touched
+      DocumentGeneration = 0L
     }
 
 type FileSystem(actualFs: IFileSystem, tryFindFile: string<LocalPath> -> VolatileFile option) =
