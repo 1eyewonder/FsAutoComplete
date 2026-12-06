@@ -4,6 +4,8 @@ open System
 open System.Collections.Concurrent
 open System.IO
 open Expecto
+open FSharp.Data.Adaptive
+open FsAutoComplete.Lsp
 open Helpers
 open Helpers.Expecto.ShadowedTimeouts
 open FsAutoComplete
@@ -217,6 +219,57 @@ let tests createLoader sourceTextFactory transparent =
   testList
     "Workspace project paths"
     [
+      testCaseAsync "analyzer discovery follows project metadata without demanding compiler snapshots"
+      <| async {
+        let projectPath =
+          Path.Combine(__SOURCE_DIRECTORY__, "TestCases", "FindReferences", "Solution", "A", "A.fsproj")
+
+        do! prepareTestProjects (Path.GetDirectoryName projectPath)
+
+        let options =
+          (createLoader ()).LoadProjects([ projectPath ])
+          |> Seq.find (fun project -> project.ProjectFileName = projectPath)
+
+        let project root : LoadedProject =
+          let analyzer: Types.Analyzer =
+            {
+              PropertyName = "PkgAnalyzers"
+              NugetPackageRoot = root
+              DllRootPath = Path.Combine(root, "analyzers")
+            }
+
+          {
+            ProjectOptions =
+              { options with
+                  Analyzers = [ analyzer ]
+              }
+            LanguageVersion = FCSPatches.LanguageVersionShim.fromOtherOptions options.OtherOptions
+            FSharpProjectCompilerOptions =
+              AVal.custom (fun _ -> failtest "Analyzer discovery forced a compiler snapshot")
+          }
+
+        let key = Utils.normalizePath projectPath
+        let projects = cmap [ key, project "original" ]
+
+        let roots =
+          AnalyzerProjects.observe projects
+          |> AVal.map (List.collect (fun p -> p.ProjectOptions.Analyzers |> List.map _.DllRootPath))
+
+        Expect.equal
+          (AVal.force roots)
+          [ Path.Combine("original", "analyzers") ]
+          "The project contributes its analyzers"
+
+        transact (fun () -> projects.[key] <- project "updated")
+
+        Expect.equal
+          (AVal.force roots)
+          [ Path.Combine("updated", "analyzers") ]
+          "Reloading the same project updates its analyzers"
+
+        transact (fun () -> projects.Remove key |> ignore)
+        Expect.isEmpty (AVal.force roots) "Removing the project removes its contribution"
+      }
       testCaseAsync "load explicitly requested dependencies first" (run true)
       testCaseAsync "load explicitly requested consumer first" (run false)
     ]

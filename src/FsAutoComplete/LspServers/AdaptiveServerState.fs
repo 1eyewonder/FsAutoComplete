@@ -183,6 +183,12 @@ type LoadedProject =
 
   member x.ProjectFileName = x.ProjectOptions.ProjectFileName
 
+module internal AnalyzerProjects =
+  // Analyzer discovery reads MSBuild metadata. Subscribing to compiler snapshots here
+  // makes ordinary source edits re-evaluate the workspace-wide analyzer configuration.
+  let observe (projects: amap<string<LocalPath>, LoadedProject>) =
+    projects |> AMap.toAVal |> AVal.map HashMap.toValueList
+
 /// The reality is a file can be in multiple projects
 /// This is extracted to make it easier to do some type of customized select in the future
 type IFindProject =
@@ -1474,9 +1480,11 @@ type AdaptiveState
       and! includeAnalyzers = config |> AVal.map (fun c -> c.IncludeAnalyzers)
       and! excludeAnalyzers = config |> AVal.map (fun c -> c.ExcludeAnalyzers)
       and! analyzerPaths = analyzerPaths
-      and! loadedProjects = getAllLoadedProjects
+      and! projects = loadedProjects
 
-      return enableAnalyzers, includeAnalyzers, excludeAnalyzers, analyzerPaths, loadedProjects
+      let! projects = AnalyzerProjects.observe projects
+
+      return enableAnalyzers, includeAnalyzers, excludeAnalyzers, analyzerPaths, projects
     }
 
   do
