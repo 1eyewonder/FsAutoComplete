@@ -288,10 +288,12 @@ module private Section =
     | None -> ""
 
   let fromList (name: string) (content: string seq) =
-    if Seq.isEmpty content then
+    let items = Seq.toArray content
+
+    if Array.isEmpty items then
       ""
     else
-      addSection name (content |> String.concat nl)
+      addSection name (String.concat nl items)
 
 module private Format =
 
@@ -310,7 +312,7 @@ module private Format =
 
   type FormatterInfo =
     {
-      TagName: string
+      Pattern: string
       Formatter: TagInfo -> string option
     }
 
@@ -366,7 +368,7 @@ module private Format =
       None
 
   let rec private applyFormatter (info: FormatterInfo) text =
-    let pattern = tagPattern info.TagName
+    let pattern = info.Pattern
 
     match Regex.Match(text, pattern, RegexOptions.IgnoreCase) with
     | m when m.Success ->
@@ -413,7 +415,7 @@ module private Format =
 
   let private codeBlock =
     {
-      TagName = "code"
+      Pattern = tagPattern "code"
       Formatter =
         function
         | VoidElement _ -> None
@@ -455,7 +457,7 @@ module private Format =
 
   let private example =
     {
-      TagName = "example"
+      Pattern = tagPattern "example"
       Formatter =
         function
         | VoidElement _ -> None
@@ -478,7 +480,7 @@ module private Format =
 
   let private codeInline =
     {
-      TagName = "c"
+      Pattern = tagPattern "c"
       Formatter =
         function
         | VoidElement _ -> None
@@ -491,7 +493,7 @@ module private Format =
 
   let private anchor =
     {
-      TagName = "a"
+      Pattern = tagPattern "a"
       Formatter =
         function
         | VoidElement attributes ->
@@ -508,7 +510,7 @@ module private Format =
 
   let private paragraph =
     {
-      TagName = "para"
+      Pattern = tagPattern "para"
       Formatter =
         function
         | VoidElement _ -> None
@@ -519,7 +521,7 @@ module private Format =
 
   let private block =
     {
-      TagName = "block"
+      Pattern = tagPattern "block"
       Formatter =
         function
         | VoidElement _ -> None
@@ -527,6 +529,8 @@ module private Format =
         | NonVoidElement(innerText, _) -> nl + innerText + nl |> Some
     }
     |> applyFormatter
+
+  let private seePattern = tagPattern "see"
 
   let private see (showDocumentationLinks: bool) (tryResolveCref: string -> (string * string * string) option) =
     let formatFromAttributes (attrs: Map<string, string>) =
@@ -543,7 +547,7 @@ module private Format =
         | None -> None
 
     {
-      TagName = "see"
+      Pattern = seePattern
       Formatter =
         function
         | VoidElement attributes -> formatFromAttributes attributes
@@ -565,7 +569,7 @@ module private Format =
 
   let private xref =
     {
-      TagName = "xref"
+      Pattern = tagPattern "xref"
       Formatter =
         function
         | VoidElement attributes ->
@@ -585,7 +589,7 @@ module private Format =
 
   let private paramRef =
     {
-      TagName = "paramref"
+      Pattern = tagPattern "paramref"
       Formatter =
         function
         | VoidElement attributes ->
@@ -608,7 +612,7 @@ module private Format =
 
   let private typeParamRef =
     {
-      TagName = "typeparamref"
+      Pattern = tagPattern "typeparamref"
       Formatter =
         function
         | VoidElement attributes ->
@@ -745,7 +749,7 @@ module private Format =
 
   let private convertTable =
     {
-      TagName = "table"
+      Pattern = tagPattern "table"
       Formatter =
         function
         | VoidElement _ -> None
@@ -900,7 +904,7 @@ module private Format =
       | _ -> res
 
     {
-      TagName = "list"
+      Pattern = tagPattern "list"
       Formatter =
         function
         | VoidElement _ -> None
@@ -989,23 +993,29 @@ module private Format =
     (tryResolveCref: string -> (string * string * string) option)
     (text: string)
     =
-    text
-    // Remove invalid syntax first
-    // It's easier to identify invalid patterns when no transformation has been done yet
-    |> removeInvalidOrBlock
-    // Start the transformation process
-    |> paragraph
-    |> example
-    |> block
-    |> codeInline
-    |> codeBlock
-    |> see showDocumentationLinks tryResolveCref
-    |> xref
-    |> paramRef
-    |> typeParamRef
-    |> anchor
-    |> list
-    |> convertTable
+    let formatted =
+      if text.Contains('<') then
+        text
+        // Remove invalid syntax first
+        // It's easier to identify invalid patterns when no transformation has been done yet
+        |> removeInvalidOrBlock
+        // Start the transformation process
+        |> paragraph
+        |> example
+        |> block
+        |> codeInline
+        |> codeBlock
+        |> see showDocumentationLinks tryResolveCref
+        |> xref
+        |> paramRef
+        |> typeParamRef
+        |> anchor
+        |> list
+        |> convertTable
+      else
+        text
+
+    formatted
     |> fixPortableClassLibrary
     |> handleMicrosoftOrList
     |> unescapeSpecialCharacters
@@ -1267,42 +1277,90 @@ type private XmlDocMember(doc: XmlDocument, indentationSize: int, columnOffset: 
     | FormatCommentStyle.Documentation -> this.ToDocumentationString showDocumentationLinks tryResolveCref
 
 
-let rec private readXmlDoc (reader: XmlReader) (indentationSize: int) (acc: Map<string, XmlDocMember>) =
-  let acc' =
-    match reader.Read() with
-    | false -> indentationSize, None
-    // Assembly is the first node in the XML and is at least always intended by 1 "tab"
-    // So we used it as a reference to detect the tabs sizes
-    // This is needed because `netstandard.xml` use 2 spaces tabs
-    // Where when building a C# classlib, the xml file use 4 spaces size for example
-    | true when reader.Name = "assembly" && reader.NodeType = XmlNodeType.Element ->
-      let xli: IXmlLineInfo = (box reader) :?> IXmlLineInfo
-      // - 2 : allow us to detect the position before the < char
-      xli.LinePosition - 2, Some acc
-    | true when reader.Name = "member" && reader.NodeType = XmlNodeType.Element ->
-      try
-        // We detect the member LinePosition so we can calculate the meaningless spaces later
-        let xli: IXmlLineInfo = (box reader) :?> IXmlLineInfo
-        let key = reader.GetAttribute("name")
-        use subReader = reader.ReadSubtree()
-        let doc = XmlDocument()
-        doc.Load(subReader)
-        // - 3 : allow us to detect the last indentation position
-        // This isn't intuitive but from my tests this is what works
-        indentationSize,
-        acc
-        |> Map.add key (XmlDocMember(doc, indentationSize, xli.LinePosition - 3))
-        |> Some
-      with ex ->
-        indentationSize, Some acc
-    | _ -> indentationSize, Some acc
+[<Struct>]
+type private XmlDocFragment =
+  {
+    Xml: string
+    Space: XmlSpace
+    IndentationSize: int
+    ColumnOffset: int
+  }
 
-  match acc' with
-  | _, None -> acc
-  | indentationSize, Some acc' -> readXmlDoc reader indentationSize acc'
+  member fragment.Parse() =
+    try
+      let doc = XmlDocument()
+      // ReadOuterXml includes inherited namespaces, but xml:space is reader context.
+      let context = XmlParserContext(null, null, null, fragment.Space)
+
+      use reader =
+        new XmlTextReader(fragment.Xml, XmlNodeType.Element, context, DtdProcessing = DtdProcessing.Prohibit)
+
+      doc.Load(reader)
+      Some(XmlDocMember(doc, fragment.IndentationSize, fragment.ColumnOffset))
+    with _ ->
+      None
+
+type private XmlDocIndex(members: Dictionary<string, XmlDocFragment>) =
+  // Repeated requests for the current symbol can reuse its tree. Keep just one
+  // resolved member so browsing an entire assembly cannot retain every tree.
+  let mutable lastLookup: (string * XmlDocMember option) option = None
+
+  let tryParse name =
+    match members.TryGetValue name with
+    | true, fragment -> fragment.Parse()
+    | _ -> None
+
+  member _.TryFind(name: string) =
+    match Threading.Volatile.Read(&lastLookup) with
+    | Some(key, result) when key = name -> result
+    | _ ->
+      let result =
+        tryParse name
+        |> Option.map (fun memberDoc ->
+          // Resolve one level of inheritdoc in the same assembly.
+          memberDoc.InheritDocCref
+          |> Option.bind tryParse
+          |> Option.defaultValue memberDoc)
+
+      Threading.Volatile.Write(&lastLookup, Some(name, result))
+      result
+
+let private readXmlDoc (reader: XmlReader) =
+  let members = Dictionary<string, XmlDocFragment>(StringComparer.Ordinal)
+  let lineInfo = box reader :?> IXmlLineInfo
+  let mutable indentationSize = 0
+
+  while reader.Read() do
+    if reader.NodeType = XmlNodeType.Element then
+      match reader.Name with
+      | "assembly" ->
+        // The assembly element is indented one level in generated documentation.
+        indentationSize <- lineInfo.LinePosition - 2
+      | "member" ->
+        let key = reader.GetAttribute("name")
+        let xmlSpace = reader.XmlSpace
+        use subtree = reader.ReadSubtree()
+        subtree.Read() |> ignore
+        let xml = subtree.ReadOuterXml()
+        // ReadSubtree leaves the outer reader on the closing tag. Its column
+        // determines how much indentation the formatter strips from code samples.
+        if not (isNull key) then
+          let fragment =
+            {
+              Xml = xml
+              Space = xmlSpace
+              IndentationSize = indentationSize
+              ColumnOffset = lineInfo.LinePosition - 3
+            }
+          // As before, the last valid entry wins for duplicate signatures.
+          if not (members.TryAdd(key, fragment)) && fragment.Parse().IsSome then
+            members[key] <- fragment
+      | _ -> ()
+
+  XmlDocIndex(members)
 
 let private xmlDocCache =
-  Collections.Concurrent.ConcurrentDictionary<string, Map<string, XmlDocMember>>()
+  Collections.Concurrent.ConcurrentDictionary<string, Lazy<XmlDocIndex option>>()
 
 let private findCultures v =
   let rec loop state (v: System.Globalization.CultureInfo) =
@@ -1342,7 +1400,7 @@ let private getXmlDoc dllFile =
   let xmlFile = findLocalizedXmlFile xmlFile
 
   match xmlDocCache.TryGetValue xmlFile with
-  | true, cachedXmlFile -> Some cachedXmlFile
+  | true, cachedXmlFile -> cachedXmlFile.Value
   | false, _ ->
     let rec exists filePath tryAgain =
       match File.Exists filePath, tryAgain with
@@ -1375,29 +1433,22 @@ let private getXmlDoc dllFile =
     match foundXmlFile with
     | None -> None
     | Some actualXmlFile ->
-      // Prevent other threads from tying to add the same doc simultaneously
-      xmlDocCache.AddOrUpdate(xmlFile, Map.empty, (fun _ _ -> Map.empty)) |> ignore
+      let load () =
+        try
+          use input: TextReader =
+            if actualXmlFile.Contains "netstandard.xml" then
+              // Some netstandard docs need their malformed paragraph markup repaired first.
+              let content = pPattern.Replace(File.ReadAllText(actualXmlFile), "$2")
+              new StringReader(content.Replace("<p>", "").Replace("</p>", "").Replace("<br>", ""))
+            else
+              File.OpenText(actualXmlFile)
 
-      try
-        let cnt = File.ReadAllText actualXmlFile
-        //Workaround for netstandard xmlDoc
-        let cnt =
-          if actualXmlFile.Contains "netstandard.xml" then
-            let cnt = pPattern.Replace(cnt, "$2")
+          use reader = XmlReader.Create input
+          Some(readXmlDoc reader)
+        with _ ->
+          None
 
-            cnt.Replace("<p>", "").Replace("</p>", "").Replace("<br>", "")
-          else
-            cnt
-
-        use stringReader = new StringReader(cnt)
-        use reader = XmlReader.Create stringReader
-        let xmlDoc = readXmlDoc reader 0 Map.empty
-
-        xmlDocCache.AddOrUpdate(xmlFile, xmlDoc, (fun _ _ -> xmlDoc)) |> ignore
-
-        Some xmlDoc
-      with _ ->
-        None // TODO: Remove the empty map from cache to try again in the next request?
+      xmlDocCache.GetOrAdd(xmlFile, fun _ -> lazy (load ())).Value
 
 // --------------------------------------------------------------------------------------
 // Formatting of tool-tip information displayed in F# IntelliSense
@@ -1446,20 +1497,9 @@ let private tryGetXmlDocMember (xmlDoc: FSharpXmlDoc) =
       TryGetXmlDocMemberResult.Some xmlDoc
 
     | FSharpXmlDoc.FromXmlFile(dllFile, memberName) ->
-      match getXmlDoc dllFile with
-      | Some doc ->
-        match doc.TryGetValue memberName with
-        | true, docmember ->
-          // Resolve <inheritdoc cref="..."/> by looking up the referenced member
-          // in the same assembly's XML doc file (one level of indirection).
-          match docmember.InheritDocCref with
-          | Some cref ->
-            match doc.TryGetValue cref with
-            | true, inherited -> TryGetXmlDocMemberResult.Some inherited
-            | false, _ -> TryGetXmlDocMemberResult.Some docmember
-          | None -> TryGetXmlDocMemberResult.Some docmember
-        | false, _ -> TryGetXmlDocMemberResult.None
-      | _ -> TryGetXmlDocMemberResult.None
+      match getXmlDoc dllFile |> Option.bind (fun index -> index.TryFind memberName) with
+      | Some memberDoc -> TryGetXmlDocMemberResult.Some memberDoc
+      | None -> TryGetXmlDocMemberResult.None
 
     | FSharpXmlDoc.None -> TryGetXmlDocMemberResult.None
   with ex ->

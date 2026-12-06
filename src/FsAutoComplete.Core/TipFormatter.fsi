@@ -29,7 +29,7 @@ module private Format =
 
   type FormatterInfo =
     {
-      TagName: string
+      Pattern: string
       Formatter: TagInfo -> string option
     }
 

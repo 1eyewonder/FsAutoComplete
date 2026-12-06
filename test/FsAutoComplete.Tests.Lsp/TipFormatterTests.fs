@@ -3,6 +3,8 @@
 module FsAutoComplete.Tests.TipFormatterTests
 
 open Expecto
+open System
+open System.IO
 open FSharp.Compiler.Symbols
 open FSharp.Compiler.Text
 open FsAutoComplete
@@ -260,5 +262,118 @@ let cleanParameterDisplayTests =
         Expect.equal result "flag: bool = false" "should strip attribute block and append = false"
     ]
 
+let private fileDocTests =
+  let withXmlDoc (xml: string) f =
+    let path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".xml")
+
+    try
+      File.WriteAllText(path, xml)
+      f (fun name -> FSharpXmlDoc.FromXmlFile(path, name))
+    finally
+      File.Delete path
+
+  let withMembers members =
+    withXmlDoc (
+      "<doc>\n  <assembly><name>Test</name></assembly>\n  <members>\n"
+      + members
+      + "\n  </members>\n</doc>"
+    )
+
+  testList
+    "file documentation"
+    [
+      testCase "member fragments inherit xml:space from the documentation file"
+      <| fun _ ->
+        let xml =
+          """<doc>
+  <members xml:space="preserve">
+    <member name="T:Spacing"><summary><c>a</c>   <c>b</c></summary></member>
+  </members>
+</doc>"""
+
+        withXmlDoc xml (fun doc ->
+          Expect.stringContains (getDoc (doc "T:Spacing")) "`a`   `b`" "preserve significant whitespace between tags")
+
+      testCase "adjacent members, duplicate signatures and a forward inheritdoc reference"
+      <| fun _ ->
+        let members =
+          """    <member name="T:Alias"><inheritdoc cref="T:Target"/></member><member name="T:Target"><summary>older</summary></member>
+    <member name="T:Target"><summary>Use <c>x</c> &amp; y.</summary></member>
+    <member name="T:Target"><param>missing attribute</param></member>"""
+
+        withMembers members (fun doc ->
+          let target = getDoc (doc "T:Target")
+          Expect.stringContains target "Use `x` & y." "use the last valid definition and preserve inline markup"
+          Expect.equal (getDoc (doc "T:Alias")) target "resolve the forward reference from the same index"
+
+          Expect.equal
+            (TipFormatter.formatDocumentationFromXmlDoc (doc "T:Missing") false (fun _ -> None))
+            TipFormatter.TipFormatterResult.None
+            "unknown signature")
+
+      testCase "concurrent first requests all see the populated index"
+      <| fun _ ->
+        let members =
+          [
+            for i in 1..512 -> $"    <member name=\"T:Type{i}\"><summary>Summary {i}.</summary></member>"
+          ]
+          |> String.concat "\n"
+
+        withMembers members (fun doc ->
+          [| 1..32 |]
+          |> Array.Parallel.iter (fun i ->
+            let rendered = getDoc (doc $"T:Type{i}")
+            Expect.stringContains rendered $"Summary {i}." "the requested member should be available"))
+
+      testCase "cached file documentation uses the current request's link resolver"
+      <| fun _ ->
+        let members =
+          """    <member name="T:A"><summary>See <see cref="T:Async`1"/>.</summary></member>
+    <member name="T:B"><summary>Other member</summary></member>"""
+
+        withMembers members (fun doc ->
+          let plain = getDoc (doc "T:A")
+          let linked = getDocWith true tryResolveAsyncCref (doc "T:A")
+          Expect.stringContains linked "command:" "the cached member can render links"
+          Expect.notEqual linked plain "formatting options belong to the request"
+          getDoc (doc "T:B") |> ignore
+          Expect.equal (getDoc (doc "T:A")) plain "revisiting a member preserves its documentation")
+    ]
+
 let allTests =
-  testList "TipFormatter" [ seeTests; seeAlsoTests; inheritDocTests; cleanParameterDisplayTests ]
+  testList
+    "TipFormatter"
+    [
+      testCase "plain text descriptions still render entities and alternatives"
+      <| fun _ ->
+        let rendered =
+          makeXmlDoc [| "<summary>x &lt; y -or- x &amp; y</summary>" |] |> getDoc
+
+        Expect.stringContains rendered ">    x < y" "decode the first alternative"
+        Expect.stringContains rendered "*or*" "render the separator"
+        Expect.stringContains rendered ">    x & y" "decode the second alternative"
+
+      testCase "resolve each documentation link in the remarks section once"
+      <| fun _ ->
+        let requests = ResizeArray<string>()
+
+        let resolve cref =
+          requests.Add(cref)
+          Some(cref, "Example", "Target")
+
+        let xml =
+          makeXmlDoc
+            [|
+              """<summary>Summary</summary><remarks><see cref="T:First"/></remarks><remarks><see cref="T:Second"/></remarks>"""
+            |]
+
+        let rendered = getDocWith true resolve xml
+        Expect.stringContains rendered "**Remarks**" "render the remarks section"
+        Expect.sequenceEqual requests [ "T:First"; "T:Second" ] "resolve in document order"
+
+      seeTests
+      seeAlsoTests
+      inheritDocTests
+      cleanParameterDisplayTests
+      fileDocTests
+    ]
