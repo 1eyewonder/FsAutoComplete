@@ -36,6 +36,8 @@
     <Compile Include="LspServers\ProjectWorkspace.fsi" />
     <Compile Include="LspServers\ProjectWorkspace.fs" />
     <Compile Include="LspServers/Common.fs" />
+    <InternalsVisibleTo Include="FsAutoComplete.Tests.Lsp" />
+    <Compile Include="LspServers/DependentCheckAdmission.fs" />
     <Compile Include="LspServers/AdaptiveServerState.fsi" />
     <Compile Include="LspServers/AdaptiveServerState.fs" />
     <Compile Include="LspServers/FantomasReporting.fs" />

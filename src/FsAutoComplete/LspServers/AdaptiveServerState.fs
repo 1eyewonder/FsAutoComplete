@@ -494,8 +494,6 @@ type AdaptiveState
   let fileParsed =
     Event<FSharpParseFileResults * CompilerProjectOption * CancellationToken>()
 
-  let fileChecked = Event<FileHasBeenChecked>()
-
   /// Gets the function that finds the tests of the test framework that the project references.
   /// Returns None when the project references none of the supported test frameworks, so it has no tests.
   let tryGetTestDetector (proj: CompilerProjectOption) =
@@ -536,6 +534,16 @@ type AdaptiveState
     <| fileParsed.Publish.Subscribe(fun (parseResults, proj, ct) -> detectTests parseResults proj ct)
 
   let analyzersLocker = new SemaphoreSlim(1, 1)
+
+  let dependentCheckAdmission = DependentCheckAdmission()
+
+  let dependentCheckSlots =
+    let maxConcurrent =
+      match Int32.TryParse(Environment.GetEnvironmentVariable "FSAC_DEPENDENT_CHECK_CONCURRENCY") with
+      | true, value when value > 0 -> value
+      | _ -> 2
+
+    new SemaphoreSlim(maxConcurrent, maxConcurrent)
 
   let typecheckLocker =
     let maxConcurrency =
@@ -1442,47 +1450,49 @@ type AdaptiveState
   // checked while Dispose runs still links to it.
   let disposed = new CancellationTokenSource()
 
-  do
-    disposables.Add
-    <| fileChecked.Publish.Subscribe(fun (checkedFile) ->
+  let analyzeCheckedFile onPublished (checkedFile: FileHasBeenChecked) =
+    async {
+      try
+        if checkedFile.VolatileFile.Source.Length > 0 then
+          let config = config |> AVal.force
+          let analyzerPaths = analyzerPaths |> AVal.force
+          do! builtInCompilerAnalyzers config checkedFile.VolatileFile checkedFile.ParseAndCheckResults
+
+          do!
+            runAnalyzers
+              config
+              analyzerPaths
+              checkedFile.ParseAndCheckResults
+              checkedFile.VolatileFile
+              checkedFile.Options
+              checkedFile.CompilerOptions
+
+        do!
+          lspClient.NotifyDocumentAnalyzed
+            {
+              TextDocument =
+                {
+                  Uri = checkedFile.VolatileFile.FileName |> Path.LocalPathToUri
+                  Version = checkedFile.VolatileFile.Version
+                }
+            }
+
+        onPublished ()
+      with
+      | :? OperationCanceledException -> ()
+      | ex -> logger.error (Log.setMessage "Analyzing a checked file failed" >> Log.addExn ex)
+    }
+
+  let startFileAnalysis (checkedFile: FileHasBeenChecked) =
+    async {
       let cancellation =
         CancellationTokenSource.CreateLinkedTokenSource(checkedFile.CancellationToken, disposed.Token)
 
-      async {
-        // An exception that escapes Async.Start ends the process.
-        try
-          if checkedFile.VolatileFile.Source.Length > 0 then
-            let config = config |> AVal.force
-            let analyzerPaths = analyzerPaths |> AVal.force
-            do! builtInCompilerAnalyzers config checkedFile.VolatileFile checkedFile.ParseAndCheckResults
-
-            do!
-              runAnalyzers
-                config
-                analyzerPaths
-                checkedFile.ParseAndCheckResults
-                checkedFile.VolatileFile
-                checkedFile.Options
-                checkedFile.CompilerOptions
-
-          do!
-            lspClient.NotifyDocumentAnalyzed
-              {
-                TextDocument =
-                  {
-                    Uri = checkedFile.VolatileFile.FileName |> Path.LocalPathToUri
-                    Version = checkedFile.VolatileFile.Version
-                  }
-              }
-        with
-        | :? OperationCanceledException -> ()
-        | ex -> logger.error (Log.setMessage "Analyzing a checked file failed" >> Log.addExn ex)
-      }
-      |> fun work -> Async.StartAsTask(work, cancellationToken = cancellation.Token)
-      // Also when the work was cancelled before it started, and the try above never ran.
-      |> fun work -> work.ContinueWith(fun (_: Task<unit>) -> cancellation.Dispose()) |> ignore)
-
-
+      let work =
+        Async.StartAsTask(analyzeCheckedFile ignore checkedFile, cancellationToken = cancellation.Token)
+      // Also dispose the source if cancellation prevented the workflow from starting.
+      work.ContinueWith(fun (_: Task<unit>) -> cancellation.Dispose()) |> ignore
+    }
 
   /// <summary>
   /// Evaluates the adaptive value <see cref='F:getAllLoadedProjects '/> and returns its current value.
@@ -1540,14 +1550,12 @@ type AdaptiveState
       // ignore if already cancelled
       ()
 
-  let resetCancellationToken (filePath: string<LocalPath>) version =
-    let adder _ = new CancellationTokenSource()
-
-    let updater _key value =
-      cancelToken filePath version value
-      new CancellationTokenSource()
-
-    openFilesTokens.AddOrUpdate(filePath, adder, updater).Token
+  // Source mutations share the admission lock. Cancel the replaced token outside that lock.
+  let replaceOpenFileToken filePath =
+    let previous = tryGetOpenFileToken filePath
+    let current = new CancellationTokenSource()
+    openFilesTokens[filePath] <- current
+    current.Token, previous
 
 
   let updateOpenFiles (file: VolatileFile) =
@@ -1555,19 +1563,18 @@ type AdaptiveState
 
     let updater _ (v: cval<_>) = v.Value <- file
 
-    resetCancellationToken file.FileName file.Version |> ignore<CancellationToken>
-
+    let token = replaceOpenFileToken file.FileName
     transact (fun () -> openFiles.AddOrElse(file.Source.FileName, adder, updater))
+    token
 
-  let updateTextChanges filePath ((changes: DidChangeTextDocumentParams, _) as p) =
+  let updateTextChanges filePath p =
 
     let adder _ = cset<_> [ p ]
     let updater _ (v: cset<_>) = v.Add p |> ignore<bool>
 
-    resetCancellationToken filePath changes.TextDocument.Version
-    |> ignore<CancellationToken>
-
+    let _, previous = replaceOpenFileToken filePath
     transact (fun () -> textChanges.AddOrElse(filePath, adder, updater))
+    previous
 
   let isFileOpen file = openFiles |> AMap.tryFindA file |> AVal.map (Option.isSome)
 
@@ -2036,22 +2043,26 @@ type AdaptiveState
 
         do! triggerNotificationAndWait (NotificationEvent.ParseError(errors, file.Source.FileName, file.Version)) ct
 
-        fileChecked.Trigger(
-          {
-            Options = options
-            CompilerOptions = compilerOptions
-            ParseAndCheckResults = parseAndCheck
-            VolatileFile = file
-            CancellationToken = ct
-          }
-        )
+        return
+          Ok
+            {
+              Options = options
+              CompilerOptions = compilerOptions
+              ParseAndCheckResults = parseAndCheck
+              VolatileFile = file
+              CancellationToken = ct
+            }
+    }
 
-
-        return Ok parseAndCheck
+  let withFileAnalysis (analyze: FileHasBeenChecked -> Async<unit>) (check: Async<Result<FileHasBeenChecked, string>>) =
+    asyncResult {
+      let! checkedFile = check
+      do! analyze checkedFile
+      return checkedFile.ParseAndCheckResults
     }
 
   /// Bypass Adaptive checking and tell the checker to check a file
-  let bypassAdaptiveTypeCheck (filePath: string<LocalPath>) loadedProj compilerOptions =
+  let bypassAdaptiveTypeCheck analyze (filePath: string<LocalPath>) loadedProj compilerOptions =
     asyncResult {
       try
         logger.info (
@@ -2063,7 +2074,9 @@ type AdaptiveState
 
         let! fileInfo = forceFindOpenFileOrRead filePath
         // Don't cache for autocompletions as we really only want to cache "Opened" files.
-        return! parseAndCheckFile checker fileInfo loadedProj compilerOptions false
+        return!
+          parseAndCheckFile checker fileInfo loadedProj compilerOptions false
+          |> withFileAnalysis analyze
 
       with e ->
 
@@ -2134,6 +2147,7 @@ type AdaptiveState
 
               return!
                 parseAndCheckFile checker info loadedProj snap true
+                |> withFileAnalysis startFileAnalysis
                 |> Async.withCancellation linkedCts.Token
             }
 
@@ -2196,7 +2210,7 @@ type AdaptiveState
         match! forceGetProjectOptions file with
         | Ok opts ->
           let compilerOptions = AVal.force opts.FSharpProjectCompilerOptions
-          return! bypassAdaptiveTypeCheck file opts compilerOptions
+          return! bypassAdaptiveTypeCheck startFileAnalysis file opts compilerOptions
         | Error e -> return Error e
     }
 
@@ -2681,14 +2695,20 @@ type AdaptiveState
 
       (AVal.force checker).RemoveFileFromCache(filePath)
 
-      transact (fun () ->
-        openFiles.Remove filePath |> ignore<bool>
+      let previous =
+        dependentCheckAdmission.CommitFileChange(
+          UMX.untag filePath,
+          fun () ->
+            transact (fun () ->
+              openFiles.Remove filePath |> ignore<bool>
+              textChanges.Remove filePath |> ignore<bool>)
 
-        match openFilesTokens.TryRemove(filePath) with
-        | (true, cts) -> cancelToken filePath None cts
-        | _ -> ()
+            match openFilesTokens.TryRemove(filePath) with
+            | true, cts -> Some cts
+            | _ -> None
+        )
 
-        textChanges.Remove filePath |> ignore<bool>)
+      previous |> Option.iter (cancelToken filePath None)
 
       // Flush changes to the adaptive system so they can remove the file from their cache
       let! _ = forceGetOpenFileTypeCheckResults filePath
@@ -2736,7 +2756,11 @@ type AdaptiveState
 
 
 
-  let bypassAdaptiveAndCheckDependenciesForFile (sourceFilePath: string<LocalPath>) =
+  let bypassAdaptiveAndCheckDependenciesForFile
+    (batch: DependentCheckBatch)
+    (sourceFilePath: string<LocalPath>)
+    (rootToken: CancellationToken)
+    =
     asyncEx {
       let tags =
         [ SemanticConventions.fsac_sourceCodePath, box (UMX.untag sourceFilePath) ]
@@ -2768,39 +2792,57 @@ type AdaptiveState
           && file.Contains "AssemblyAttributes.fs" |> not)
 
       use progress = typecheckProgressReporter.BeginBatch(innerChecks.Length)
-      let rootToken = sourceFilePath |> getOpenFileTokenOrDefault
+      let! requestToken = Async.CancellationToken
+
+      use batchCancellation =
+        CancellationTokenSource.CreateLinkedTokenSource(
+          rootToken,
+          progress.CancellationToken,
+          disposed.Token,
+          requestToken
+        )
 
       let checksToPerform =
         innerChecks
         |> Array.map (fun (proj, file) ->
           asyncEx {
-            let fileToken =
-              if file = sourceFilePath then
-                // dont reset the token for the incoming file as it would cancel the whole operation
-                CancellationToken.None
-              else
-                // only cancel other files
-                // If we have multiple saves from separate root files we want only one to be running
-                resetCancellationToken file None
+            batchCancellation.Token.ThrowIfCancellationRequested()
 
-            // join with the root token as well since we want to cancel the whole operation if the root files changes
-            use joinedToken =
-              CancellationTokenSource.CreateLinkedTokenSource(rootToken, fileToken, progress.CancellationToken)
+            match batch.TryBeginCheck(proj.ProjectFileName, proj.ProjectOptions.TargetFramework, UMX.untag file) with
+            | None -> ()
+            | Some(fileToken, lease) ->
+              use _lease = lease
 
-            use _fileProgress = progress.Begin()
+              use joinedToken =
+                CancellationTokenSource.CreateLinkedTokenSource(batchCancellation.Token, fileToken)
 
-            try
-              let! _ =
-                bypassAdaptiveTypeCheck (file) (proj) (AVal.force proj.FSharpProjectCompilerOptions)
-                |> Async.withCancellation joinedToken.Token
+              try
+                let! _ =
+                  task {
+                    // Share admission across overlapping saves. Keep the slot until the analyzers publish diagnostics.
+                    use! _slot = dependentCheckSlots.LockAsync(joinedToken.Token).AsTask()
+                    use _fileProgress = progress.Begin()
 
-              ()
-            with :? OperationCanceledException when
-                fileToken.IsCancellationRequested
-                && not rootToken.IsCancellationRequested
-                && not progress.CancellationToken.IsCancellationRequested ->
-              // if a file shows up multiple times in the list such as Microsoft.NET.Test.Sdk.Program.fs we may cancel it but we don't want to stop the whole operation for it
-              ()
+                    let onPublished () =
+                      if not joinedToken.IsCancellationRequested then
+                        lease.Complete()
+
+                    let check =
+                      bypassAdaptiveTypeCheck
+                        (analyzeCheckedFile onPublished)
+                        file
+                        proj
+                        (AVal.force proj.FSharpProjectCompilerOptions)
+
+                    return! Async.StartAsTask(check, cancellationToken = joinedToken.Token)
+                  }
+
+                ()
+              with :? OperationCanceledException when
+                  fileToken.IsCancellationRequested
+                  && not batchCancellation.IsCancellationRequested ->
+                // A new edit or a newer save superseded only this file.
+                ()
           })
 
       try
@@ -2849,7 +2891,10 @@ type AdaptiveState
         // We want to try to use the file system's DateTime if available
         let file = VolatileFile.Create(sourceTextFactory.Create(filePath, text), version)
 
-        updateOpenFiles file
+        let _, previous =
+          dependentCheckAdmission.CommitFileChange(UMX.untag filePath, fun () -> updateOpenFiles file)
+
+        previous |> Option.iter (cancelToken filePath file.Version)
 
         do!
           forceGetOpenFileTypeCheckResults filePath
@@ -2858,9 +2903,15 @@ type AdaptiveState
       return ()
     }
 
-  member x.ChangeDocument(filePath, p: DidChangeTextDocumentParams) =
+  member x.ChangeDocument(filePath: string<LocalPath>, p: DidChangeTextDocumentParams) =
     cancellableTask {
-      updateTextChanges filePath (p, DateTime.UtcNow)
+      let previous =
+        dependentCheckAdmission.CommitFileChange(
+          UMX.untag filePath,
+          fun () -> updateTextChanges filePath (p, DateTime.UtcNow)
+        )
+
+      previous |> Option.iter (cancelToken filePath p.TextDocument.Version)
 
       do!
         forceGetOpenFileTypeCheckResults filePath
@@ -2885,12 +2936,21 @@ type AdaptiveState
           // Very unlikely to get here
           VolatileFile.Create(sourceTextFactory.Create(filePath, text.Value), 0))
 
-      transact (fun () ->
-        updateOpenFiles file
-        textChanges.Remove filePath |> ignore<bool>)
+      let (rootToken, previous), batch =
+        dependentCheckAdmission.CommitSave(
+          UMX.untag filePath,
+          fun () ->
+            transact (fun () ->
+              let token = updateOpenFiles file
+              textChanges.Remove filePath |> ignore<bool>
+              token)
+        )
+
+      use _batch = batch
+      previous |> Option.iter (cancelToken filePath file.Version)
 
       let! _ = forceGetOpenFileTypeCheckResults filePath
-      do! bypassAdaptiveAndCheckDependenciesForFile filePath
+      do! bypassAdaptiveAndCheckDependenciesForFile batch filePath rootToken
     }
 
 
@@ -2915,7 +2975,7 @@ type AdaptiveState
   member x.GetProjectOptionsForFile(filePath) = forceGetFSharpProjectOptions filePath
 
   member x.GetTypeCheckResultsForFile(filePath, opts) =
-    bypassAdaptiveTypeCheck filePath opts (opts.FSharpProjectCompilerOptions |> AVal.force)
+    bypassAdaptiveTypeCheck startFileAnalysis filePath opts (opts.FSharpProjectCompilerOptions |> AVal.force)
 
   member x.GetTypeCheckResultsForFile(filePath) =
     asyncResult {

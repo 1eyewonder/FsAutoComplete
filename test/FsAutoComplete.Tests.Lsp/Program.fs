@@ -344,6 +344,18 @@ let lspTests toolsPath =
                   servers XmlDocumentationGeneration.tests
                   servers InlayHintTests.tests
                   servers DependentFileChecking.tests
+                  inSequentialPhase (
+                    DependentFileChecking.sourceCommitOrder
+                      (fun () -> workspaceLoaderFactory toolsPath)
+                      sourceTextFactory
+                      useTransparentCompiler
+                  )
+                  inSequentialPhase (
+                    ForegroundDuringSaveTests.tests
+                      (fun () -> workspaceLoaderFactory toolsPath)
+                      sourceTextFactory
+                      useTransparentCompiler
+                  )
                   servers UnusedDeclarationsTests.tests
                   servers EmptyFileTests.tests
                   servers CallHierarchy.tests
