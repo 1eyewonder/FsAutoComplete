@@ -128,8 +128,11 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
     let mailbox =
       MailboxProcessor.Start(
         (fun inbox ->
-          let rec loop (state: Map<string, Version * Diagnostic[]>) =
-            async {
+          async {
+            let mutable state = Map.empty
+            let mutable running = true
+
+            while running do
               let! message = inbox.Receive()
 
               let completion =
@@ -154,8 +157,8 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
                       return newState
                   }
 
+                state <- newState
                 completion |> Option.iter (fun value -> value.TrySetResult() |> ignore)
-                return! loop newState
               with ex ->
                 replaceAgent uri (inbox, cts)
                 completion |> Option.iter (fun value -> value.TrySetException ex |> ignore)
@@ -167,9 +170,8 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
                 )
 
                 cts.Cancel()
-            }
-
-          loop Map.empty),
+                running <- false
+          }),
         cts.Token
       )
 

@@ -139,6 +139,32 @@ let tests state =
           | Choice3Of3 ex -> failtestf "Expected the next update to succeed, but got cancellation: %s" ex.Message
         })
       testCaseAsync
+        "a long-lived diagnostic agent publishes and clears independent sources in order"
+        (async {
+          let mutable last = None, 0
+          let mutable count = 0
+
+          let send _ version (diagnostics: Diagnostic[]) =
+            async {
+              last <- version, diagnostics.Length
+              count <- count + 1
+            }
+
+          use collection = new DiagnosticCollection(send)
+          let uri = UMX.tag "file:///diagnostic-updates.fs"
+          let item = Unchecked.defaultof<Diagnostic>
+          do! collection.SetForAndWait(uri, "analyzer", 1, [| item |])
+
+          for version in 2..1001 do
+            do! collection.SetForAndWait(uri, "compiler", version, [| item |])
+
+          Expect.equal last (Some 1001, 2) "Both sources should still contribute"
+          collection.ClearFor(uri, "analyzer")
+          do! collection.SetForAndWait(uri, "compiler", 999, [||])
+          Expect.equal last (Some 1001, 1) "Clearing one source preserves the newest compiler result"
+          Expect.equal count 1002 "Every accepted update and the clear should publish once"
+        })
+      testCaseAsync
         "versioned empty updates preserve diagnostic version ordering"
         (async {
           let verify submitEmpty uri =
