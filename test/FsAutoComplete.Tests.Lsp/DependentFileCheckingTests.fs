@@ -67,6 +67,46 @@ let tests state =
                     $"Should have some compilation errors for {bFile} after erroneous change to {aFile}"
                 })
             ])
+          serverTestListForPreparedProjects
+            "background references"
+            state
+            defaultConfigDto
+            (Some sameProjectRoot)
+            (fun server ->
+              [
+                testCaseAsync
+                  "finds a use in an unopened dependent file after saving its declaration"
+                  (async {
+                    let! aDoc, diagnostics = Server.openDocument aFile server
+                    use aDoc = aDoc
+                    Expect.isEmpty diagnostics "the declaration should typecheck"
+
+                    let! saved =
+                      Document.saveText (File.ReadAllText(Path.Combine(sameProjectRoot, aFile)) + "\n") aDoc
+
+                    Expect.isEmpty saved "the saved declaration should still typecheck"
+
+                    let! result =
+                      aDoc.Server.Server.TextDocumentReferences
+                        {
+                          TextDocument = aDoc.TextDocumentIdentifier
+                          Position = { Line = 3u; Character = 9u }
+                          Context = { IncludeDeclaration = false }
+                          WorkDoneToken = None
+                          PartialResultToken = None
+                        }
+
+                    match result with
+                    | Ok(Some locations) ->
+                      let usesInB =
+                        locations
+                        |> Array.filter (fun loc -> loc.Uri.EndsWith("/B.fs", StringComparison.Ordinal))
+
+                      Expect.hasLength usesInB 1 "the symbol-use index should contain the usage in B"
+                      Expect.equal usesInB[0].Range.Start.Line 3u "the usage is in greet"
+                    | other -> failtestf "Could not retrieve references: %A" other
+                  })
+              ])
           serverTestListForPreparedProjects "multi" state defaultConfigDto (Some sameProjectRoot) (fun server ->
             [
               testCaseAsync

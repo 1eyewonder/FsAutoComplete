@@ -96,7 +96,8 @@ type FSharpCompilerServiceChecker
     FSharpChecker.Create(
       projectCacheSize = 200,
       keepAssemblyContents = hasAnalyzers,
-      keepAllBackgroundResolutions = true,
+      // FSAC uses foreground check results and the background symbol-use index.
+      keepAllBackgroundResolutions = useTransparentCompiler,
       suggestNamesForErrors = true,
       keepAllBackgroundSymbolUses = true,
       enableBackgroundItemKeyStoreAndSemanticClassification = true,
