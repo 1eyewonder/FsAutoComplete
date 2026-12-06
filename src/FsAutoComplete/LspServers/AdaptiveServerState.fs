@@ -1290,29 +1290,52 @@ type AdaptiveState
         LanguageVersion = LanguageVersionShim.fromOtherOptions proj.OtherOptions
       })
 
+  let mutable projectOptionsStamp = DateTime.UtcNow.Ticks
+
   let createOptions useBuiltProjectReferences projectOptions =
     let projectOptions = HashMap.toValueList projectOptions
     let fsharpOptions = projectOptions |> FCS.mapManyOptions |> Seq.toList
 
-    List.zip projectOptions fsharpOptions
-    |> List.map (fun (projectOption, fso) ->
+    // FCS uses project IDs and stamps as cache keys. A referenced project must have the same
+    // options whether it is checked directly or reached through another project.
+    let normalizedOptions =
+      Dictionary<FSharpProjectOptions, FSharpProjectOptions>(HashIdentity.Reference)
 
-      let langversion = LanguageVersionShim.fromFSharpProjectOptions fso
-
-      // Set some default values as FCS uses these for identification/caching purposes
-      let fso =
-        { fso with
-            SourceFiles = fso.SourceFiles |> Array.map (Utils.normalizePath >> UMX.untag)
-            Stamp = fso.Stamp |> Option.orElse (Some DateTime.UtcNow.Ticks)
-            ProjectId = fso.ProjectId |> Option.orElse (Some(Guid.NewGuid().ToString()))
-            // Without the in-memory references, FCS reads a referenced project from the output DLL on its command line.
+    for options in fsharpOptions do
+      let normalized =
+        { options with
+            SourceFiles = options.SourceFiles |> Array.map (Utils.normalizePath >> UMX.untag)
+            Stamp =
+              options.Stamp
+              |> Option.orElseWith (fun () -> Some(Interlocked.Increment(&projectOptionsStamp)))
+            ProjectId =
+              options.ProjectId
+              |> Option.orElseWith (fun () -> Some(Guid.NewGuid().ToString()))
             ReferencedProjects =
               if useBuiltProjectReferences then
                 [||]
               else
-                fso.ReferencedProjects
+                Array.copy options.ReferencedProjects
         }
-        |> CompilerProjectOption.BackgroundCompiler
+
+      normalizedOptions.Add(options, normalized)
+
+    // Each copied array is private until the complete workspace graph is published.
+    for normalized in normalizedOptions.Values do
+      let references = normalized.ReferencedProjects
+
+      for i in 0 .. references.Length - 1 do
+        match references[i] with
+        | FSharpReferencedProject.FSharpReference(output, dependency) ->
+          match normalizedOptions.TryGetValue(dependency) with
+          | true, options -> references[i] <- FSharpReferencedProject.FSharpReference(output, options)
+          | _ -> ()
+        | _ -> ()
+
+    List.zip projectOptions fsharpOptions
+    |> List.map (fun (projectOption, fso) ->
+      let langversion = LanguageVersionShim.fromFSharpProjectOptions fso
+      let fso = normalizedOptions[fso] |> CompilerProjectOption.BackgroundCompiler
 
       Utils.normalizePath projectOption.ProjectFileName,
       {
@@ -2281,40 +2304,51 @@ type AdaptiveState
         member x.ParseFileInProject(file) = forceGetParseResults file |> Async.map (Option.ofResult)
     }
 
+  let referencedProjectPaths (project: LoadedProject) (options: CompilerProjectOption) =
+    seq {
+      yield! options.ReferencedProjectsPath
+      // MSBuild also knows references that FCS reads from the built assembly.
+      for reference in project.ProjectOptions.ReferencedProjects do
+        yield reference.ProjectFileName
+    }
+
   let getDependentProjectsOfProjects (ps: CompilerProjectOption list) =
     async {
       let! projectSnapshot = forceLoadProjects ()
 
-      let allDependents = System.Collections.Generic.HashSet<_>()
+      let references =
+        seq {
+          for project in projectSnapshot do
+            let options = AVal.force project.FSharpProjectCompilerOptions
 
-      let currentPass = ResizeArray()
-      currentPass.AddRange(ps |> List.map (fun p -> p.ProjectFileName))
+            for path in referencedProjectPaths project options do
+              yield path, (project, options)
+        }
 
-      let mutable continueAlong = true
+      let dependentsByReference = System.Linq.Enumerable.ToLookup(references, fst, snd)
 
-      while continueAlong do
-        // The project references of MSBuild too: a project referenced by its output DLL is not in the snapshot.
-        let dependents =
-          projectSnapshot
-          |> Seq.filter (fun p ->
-            (AVal.force p.FSharpProjectCompilerOptions).ReferencedProjectsPath
-            |> Seq.exists currentPass.Contains
-            || p.ProjectOptions.ReferencedProjects
-               |> List.exists (fun r -> currentPass.Contains r.ProjectFileName))
+      let roots =
+        System.Collections.Generic.HashSet<string>(ps |> Seq.map _.ProjectFileName)
 
-        if Seq.isEmpty dependents then
-          continueAlong <- false
-          currentPass.Clear()
-        else
-          for d in dependents do
-            allDependents.Add(d, AVal.force d.FSharpProjectCompilerOptions) |> ignore<bool>
+      let expanded = System.Collections.Generic.HashSet<string>(roots)
+      let pending = Queue<string>(roots)
 
-          currentPass.Clear()
-          currentPass.AddRange(dependents |> Seq.map (fun p -> p.ProjectFileName))
+      let dependents =
+        Dictionary<struct (string * string), LoadedProject * CompilerProjectOption>()
 
-      return
-        Seq.toList allDependents
-        |> List.filter (fun (_, co) -> co.ProjectFileName.EndsWith(".fsproj"))
+      while pending.Count > 0 do
+        for project, options in dependentsByReference[pending.Dequeue()] do
+          let path = project.ProjectFileName
+
+          if expanded.Add(path) then
+            pending.Enqueue(path)
+
+          // Edges identify a project by path. Keep each dependent target framework's compiler options.
+          if not (roots.Contains(path)) && options.ProjectFileName.EndsWith(".fsproj") then
+            dependents.TryAdd(struct (path, project.ProjectOptions.TargetFramework), (project, options))
+            |> ignore
+
+      return List.ofSeq dependents.Values
     }
 
   let getDeclarationLocation (symbolUse, text) =
@@ -2703,6 +2737,45 @@ type AdaptiveState
 
 
 
+  let dependentCheckBatches (checks: (LoadedProject * string<LocalPath>) array) =
+    if useTransparentCompiler then
+      [| checks |]
+    else
+      // A background builder peeks at the last known timestamps of its referenced projects.
+      // Finish checking their changed inputs before asking it to reuse its own cached results.
+      let pending =
+        checks
+        |> Array.groupBy (fun (project, _) -> project.ProjectFileName)
+        |> Array.map (fun (path, files) ->
+          let references =
+            files
+            |> Seq.map fst
+            |> Seq.distinctBy (fun project -> project.ProjectOptions.TargetFramework)
+            |> Seq.collect (fun project ->
+              referencedProjectPaths project (AVal.force project.FSharpProjectCompilerOptions))
+            |> Set.ofSeq
+
+          path, references, files)
+
+      [|
+        let mutable remaining = pending
+
+        while remaining.Length > 0 do
+          let paths = remaining |> Seq.map (fun (path, _, _) -> path) |> Set.ofSeq
+
+          let ready, waiting =
+            remaining
+            |> Array.partition (fun (_, refs, _) -> not (Seq.exists paths.Contains refs))
+
+          if ready.Length = 0 then
+            // A project-reference cycle has no dependency order. Check what remains once.
+            yield remaining |> Array.collect (fun (_, _, files) -> files)
+            remaining <- [||]
+          else
+            yield ready |> Array.collect (fun (_, _, files) -> files)
+            remaining <- waiting
+      |]
+
   let bypassAdaptiveAndCheckDependenciesForFile
     (batch: DependentCheckBatch)
     (sourceFilePath: string<LocalPath>)
@@ -2749,51 +2822,50 @@ type AdaptiveState
           requestToken
         )
 
-      let checksToPerform =
-        innerChecks
-        |> Array.map (fun (proj, file) ->
-          asyncEx {
-            batchCancellation.Token.ThrowIfCancellationRequested()
+      let checkFile (proj: LoadedProject, file: string<LocalPath>) =
+        asyncEx {
+          batchCancellation.Token.ThrowIfCancellationRequested()
 
-            match batch.TryBeginCheck(proj.ProjectFileName, proj.ProjectOptions.TargetFramework, UMX.untag file) with
-            | None -> ()
-            | Some(fileToken, lease) ->
-              use _lease = lease
+          match batch.TryBeginCheck(proj.ProjectFileName, proj.ProjectOptions.TargetFramework, UMX.untag file) with
+          | None -> ()
+          | Some(fileToken, lease) ->
+            use _lease = lease
 
-              use joinedToken =
-                CancellationTokenSource.CreateLinkedTokenSource(batchCancellation.Token, fileToken)
+            use joinedToken =
+              CancellationTokenSource.CreateLinkedTokenSource(batchCancellation.Token, fileToken)
 
-              try
-                let! _ =
-                  task {
-                    // Share admission across overlapping saves. Keep the slot until the analyzers publish diagnostics.
-                    use! _slot = dependentCheckSlots.LockAsync(joinedToken.Token).AsTask()
-                    use _fileProgress = progress.Begin()
+            try
+              let! _ =
+                task {
+                  // Share admission across overlapping saves. Keep the slot until the analyzers publish diagnostics.
+                  use! _slot = dependentCheckSlots.LockAsync(joinedToken.Token).AsTask()
+                  use _fileProgress = progress.Begin()
 
-                    let onPublished () =
-                      if not joinedToken.IsCancellationRequested then
-                        lease.Complete()
+                  let onPublished () =
+                    if not joinedToken.IsCancellationRequested then
+                      lease.Complete()
 
-                    let check =
-                      bypassAdaptiveTypeCheck
-                        (analyzeCheckedFile onPublished)
-                        file
-                        proj
-                        (AVal.force proj.FSharpProjectCompilerOptions)
+                  let check =
+                    bypassAdaptiveTypeCheck
+                      (analyzeCheckedFile onPublished)
+                      file
+                      proj
+                      (AVal.force proj.FSharpProjectCompilerOptions)
 
-                    return! Async.StartAsTask(check, cancellationToken = joinedToken.Token)
-                  }
+                  return! Async.StartAsTask(check, cancellationToken = joinedToken.Token)
+                }
 
-                ()
-              with :? OperationCanceledException when
-                  fileToken.IsCancellationRequested
-                  && not batchCancellation.IsCancellationRequested ->
-                // A new edit or a newer save superseded only this file.
-                ()
-          })
+              ()
+            with :? OperationCanceledException when
+                fileToken.IsCancellationRequested
+                && not batchCancellation.IsCancellationRequested ->
+              // A new edit or a newer save superseded only this file.
+              ()
+        }
 
       try
-        do! checksToPerform |> Async.parallel75 |> Async.Ignore<unit array>
+        for group in dependentCheckBatches innerChecks do
+          do! group |> Array.map checkFile |> Async.parallel75 |> Async.Ignore<unit array>
       with :? OperationCanceledException ->
         // The root file changed again or the user cancelled the progress report.
         logger.debug (

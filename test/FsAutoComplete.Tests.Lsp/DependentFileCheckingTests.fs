@@ -367,6 +367,76 @@ let tests state =
                 })
             ])
         ]
+      testCaseAsync
+        "Saving and repairing an inferred public type rechecks a closed third-hop dependent"
+        (async {
+          let root =
+            Path.Combine(__SOURCE_DIRECTORY__, "TestCases", "DependentFileChecking", "Transitive")
+
+          use copy = DisposableDirectory.From(DirectoryInfo(root))
+
+          let config =
+            { defaultConfigDto with
+                UnnecessaryParenthesesAnalyzer = Some false
+            }
+
+          let server = Server.create (Some copy.DirectoryInfo.FullName) config state
+          let! initialized = server
+          use _server = initialized.Server
+          let! doc, initial = Server.openDocument (Path.Combine("Origin", "Origin.fs")) server
+          use doc = doc
+          Expect.isEmpty initial "The root starts without errors"
+
+          let direct = Collections.Concurrent.ConcurrentQueue<_>()
+          let terminal = Collections.Concurrent.ConcurrentQueue<_>()
+
+          use _direct =
+            doc.Server.Events
+            |> fileDiagnostics "Bridge.fs"
+            |> Observable.subscribe direct.Enqueue
+
+          use _terminal =
+            doc.Server.Events
+            |> fileDiagnostics "Consumer.fs"
+            |> Observable.subscribe terminal.Enqueue
+
+          let save text =
+            async {
+              let! editDiagnostics = Document.changeTextTo text doc
+              Expect.isEmpty editDiagnostics "The root compiles at the new document version"
+              File.WriteAllText(doc.FilePath, text)
+              let previousDirect = direct.Count
+              let previousTerminal = terminal.Count
+              let! rootDiagnostics = Document.saveText text doc
+              Expect.isEmpty rootDiagnostics "The saved root compiles"
+              Expect.isGreaterThan direct.Count previousDirect "The direct project was rechecked"
+              Expect.isGreaterThan terminal.Count previousTerminal "The closed third-hop project was rechecked"
+
+              return
+                Array.last (terminal.ToArray())
+                |> Array.filter (fun d -> d.Source = Some "F# Compiler")
+            }
+
+          let original = File.ReadAllText doc.FilePath
+          let originalBytes = File.ReadAllBytes doc.FilePath
+          let originalStamp = File.GetLastWriteTimeUtc doc.FilePath
+
+          try
+            let! broken = save (original.Replace("= 1", "= string 1"))
+
+            Expect.isTrue
+              (broken
+               |> Array.exists (fun d ->
+                 d.Code = Some(Ionide.LanguageServerProtocol.Types.U2.C1 1)
+                 && d.Range.Start.Line = 2u))
+              $"The consumer's int binding reports a type mismatch: %A{broken}"
+
+            let! repaired = save original
+            Expect.isEmpty repaired $"Repairing the root clears the consumer's diagnostics: %A{repaired}"
+          finally
+            File.WriteAllBytes(doc.FilePath, originalBytes)
+            File.SetLastWriteTimeUtc(doc.FilePath, originalStamp)
+        })
       for tfm in tfms do
         let crossProject = crossProjectRoot tfm
         let aFile, bFile = Path.Join("Library1" </> "A.fs"), ("App" </> "B.fs")
