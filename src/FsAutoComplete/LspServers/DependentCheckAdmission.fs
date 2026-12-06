@@ -3,23 +3,33 @@ namespace FsAutoComplete.Lsp
 open System
 open System.Collections.Generic
 open System.Threading
+open System.Threading.Tasks
 open FsAutoComplete.Logging
-
-type internal DependentCheckLease =
-  inherit IDisposable
-
-  abstract Complete: unit -> unit
 
 type internal DependentCheckBatch =
   inherit IDisposable
 
-  abstract TryBeginCheck:
-    projectPath: string * targetFramework: string * filePath: string -> (CancellationToken * DependentCheckLease) option
+  abstract RunCheck:
+    projectPath: string *
+    targetFramework: string *
+    filePath: string *
+    batchToken: CancellationToken *
+    check: (CancellationToken -> (unit -> unit) -> Task<unit>) ->
+      Task<unit>
+
+type private RunningCheck() =
+  member val Cancellation = new CancellationTokenSource()
+  member val Finished = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+type private Admission =
+  | Skip
+  | WaitFor of Task
+  | Start of RunningCheck * CancellationTokenSource array
 
 type private SaveState() =
   member val ChangedFiles = HashSet<string>()
   member val Superseded = HashSet<struct (string * string * string)>()
-  member val Running = Dictionary<struct (string * string * string), CancellationTokenSource>()
+  member val Running = Dictionary<struct (string * string * string), RunningCheck>()
 
 /// Records superseded work only while the older save can still schedule that work.
 type internal DependentCheckAdmission() =
@@ -31,9 +41,9 @@ type internal DependentCheckAdmission() =
       for save in saves do
         save.ChangedFiles.Add(filePath) |> ignore
 
-        for KeyValue(struct (_, _, file), cancellation) in save.Running do
+        for KeyValue(struct (_, _, file), check) in save.Running do
           if file = filePath then
-            yield cancellation
+            yield check.Cancellation
     |]
 
   let cancel (sources: CancellationTokenSource array) =
@@ -63,53 +73,86 @@ type internal DependentCheckAdmission() =
 
     cancel previous
 
+    let admit key filePath =
+      lock saves (fun () ->
+        let index = saves.IndexOf(save)
+
+        if
+          index < 0
+          || save.ChangedFiles.Contains(filePath)
+          || save.Superseded.Contains(key)
+          || save.Running.ContainsKey(key)
+        then
+          Skip
+        else
+          let newer =
+            seq { saves.Count - 1 .. -1 .. index + 1 }
+            |> Seq.tryPick (fun i ->
+              match saves[i].Running.TryGetValue(key) with
+              | true, check -> Some check
+              | _ -> None)
+
+          match newer with
+          | Some check -> WaitFor check.Finished.Task
+          | None ->
+            let previous =
+              [|
+                for i in 0 .. index - 1 do
+                  match saves[i].Running.TryGetValue(key) with
+                  | true, older -> yield older.Cancellation
+                  | _ -> ()
+              |]
+
+            let current = RunningCheck()
+            save.Running.Add(key, current)
+            Start(current, previous))
+
     let batch =
       { new DependentCheckBatch with
-          member _.TryBeginCheck(projectPath, targetFramework, filePath) =
-            let key = struct (projectPath, targetFramework, filePath)
+          member _.RunCheck(projectPath, targetFramework, filePath, batchToken, check) =
+            task {
+              let key = struct (projectPath, targetFramework, filePath)
+              let mutable pending = true
 
-            let previous, lease =
-              lock saves (fun () ->
-                let index = saves.IndexOf(save)
+              while pending do
+                batchToken.ThrowIfCancellationRequested()
 
-                if
-                  index < 0
-                  || save.ChangedFiles.Contains(filePath)
-                  || save.Superseded.Contains(key)
-                  || (seq { index .. saves.Count - 1 }
-                      |> Seq.exists (fun i -> saves[i].Running.ContainsKey(key)))
-                then
-                  [||], None
-                else
-                  let previous =
-                    [|
-                      for i in 0 .. index - 1 do
-                        let older = saves[i]
+                match admit key filePath with
+                | Skip -> pending <- false
+                | WaitFor finished ->
+                  // A newer claim only covers this save once its diagnostics have actually been published.
+                  do! finished.WaitAsync(batchToken)
+                | Start(current, previous) ->
+                  use fileCancellation = current.Cancellation
 
-                        match older.Running.TryGetValue(key) with
-                        | true, source -> yield source
-                        | _ -> ()
-                    |]
+                  try
+                    cancel previous
 
-                  let source = new CancellationTokenSource()
-                  save.Running.Add(key, source)
+                    use joined =
+                      CancellationTokenSource.CreateLinkedTokenSource(batchToken, fileCancellation.Token)
 
-                  let lease =
-                    { new DependentCheckLease with
-                        member _.Complete() =
-                          lock saves (fun () ->
-                            for i in 0 .. saves.IndexOf(save) - 1 do
-                              saves[i].Superseded.Add(key) |> ignore)
+                    let mutable acknowledged = false
 
-                        member _.Dispose() =
-                          lock saves (fun () -> save.Running.Remove(key) |> ignore)
-                          source.Dispose()
-                    }
+                    let published () =
+                      lock saves (fun () ->
+                        if not joined.IsCancellationRequested then
+                          acknowledged <- true
 
-                  previous, Some(source.Token, lease))
+                          for i in 0 .. saves.IndexOf(save) - 1 do
+                            saves[i].Superseded.Add(key) |> ignore)
 
-            cancel previous
-            lease
+                    try
+                      do! check joined.Token published
+                    with :? OperationCanceledException when fileCancellation.IsCancellationRequested ->
+                      ()
+
+                    // A preempted worker is still responsible if the replacement stops before publication.
+                    // Ordinary failures get one attempt. A foreground edit is discarded by admit.
+                    pending <- fileCancellation.IsCancellationRequested && not acknowledged
+                  finally
+                    lock saves (fun () -> save.Running.Remove(key) |> ignore)
+                    current.Finished.TrySetResult(()) |> ignore
+            }
 
           member _.Dispose() = lock saves (fun () -> saves.Remove(save) |> ignore)
       }

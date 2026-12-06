@@ -358,6 +358,12 @@ let lspTests toolsPath =
                       useTransparentCompiler
                   )
                   inSequentialPhase (
+                    DependentFileChecking.interruptedSave
+                      (fun () -> workspaceLoaderFactory toolsPath)
+                      sourceTextFactory
+                      useTransparentCompiler
+                  )
+                  inSequentialPhase (
                     ForegroundDuringSaveTests.tests
                       (fun () -> workspaceLoaderFactory toolsPath)
                       sourceTextFactory

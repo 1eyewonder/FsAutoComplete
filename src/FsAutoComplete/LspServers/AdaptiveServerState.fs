@@ -2856,44 +2856,35 @@ type AdaptiveState
         )
 
       let checkFile (proj: LoadedProject, file: string<LocalPath>) =
-        asyncEx {
-          batchCancellation.Token.ThrowIfCancellationRequested()
+        let check (token: CancellationToken) onPublished =
+          task {
+            // Share admission across overlapping saves. Keep the slot until the analyzers publish diagnostics.
+            use! _slot = dependentCheckSlots.LockAsync(token).AsTask()
 
-          match batch.TryBeginCheck(proj.ProjectFileName, proj.ProjectOptions.TargetFramework, UMX.untag file) with
-          | None -> ()
-          | Some(fileToken, lease) ->
-            use _lease = lease
+            let work =
+              bypassAdaptiveTypeCheck
+                (analyzeCheckedFile onPublished)
+                file
+                proj
+                (AVal.force proj.FSharpProjectCompilerOptions)
 
-            use joinedToken =
-              CancellationTokenSource.CreateLinkedTokenSource(batchCancellation.Token, fileToken)
+            let! _ = Async.StartAsTask(work, cancellationToken = token)
+            return ()
+          }
 
-            try
-              let! _ =
-                task {
-                  // Share admission across overlapping saves. Keep the slot until the analyzers publish diagnostics.
-                  use! _slot = dependentCheckSlots.LockAsync(joinedToken.Token).AsTask()
-                  use _fileProgress = progress.Begin()
+        async {
+          // Report each dependent once even if an interrupted attempt must be resumed.
+          use _fileProgress = progress.Begin()
 
-                  let onPublished () =
-                    if not joinedToken.IsCancellationRequested then
-                      lease.Complete()
-
-                  let check =
-                    bypassAdaptiveTypeCheck
-                      (analyzeCheckedFile onPublished)
-                      file
-                      proj
-                      (AVal.force proj.FSharpProjectCompilerOptions)
-
-                  return! Async.StartAsTask(check, cancellationToken = joinedToken.Token)
-                }
-
-              ()
-            with :? OperationCanceledException when
-                fileToken.IsCancellationRequested
-                && not batchCancellation.IsCancellationRequested ->
-              // A new edit or a newer save superseded only this file.
-              ()
+          do!
+            batch.RunCheck(
+              proj.ProjectFileName,
+              proj.ProjectOptions.TargetFramework,
+              UMX.untag file,
+              batchCancellation.Token,
+              check
+            )
+            |> Async.AwaitTask
         }
 
       try

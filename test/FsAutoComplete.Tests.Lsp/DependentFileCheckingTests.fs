@@ -5,6 +5,8 @@ open FsAutoComplete.Lsp
 open Utils.ServerTests
 open Helpers
 open System.IO
+open System.Threading
+open System.Threading.Tasks
 open Utils.Tests
 open Utils.Server
 open System
@@ -15,12 +17,47 @@ open Helpers.Expecto.ShadowedTimeouts
 
 let (</>) (path1: string) path2 = Path.Join(path1, path2)
 
-let private overlappingSaves =
+let private signal<'T> () = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+let private overlappingSaves () =
   let beginSave (admission: DependentCheckAdmission) root = admission.CommitSave(root, ignore) |> snd
 
-  let requireCheck check =
-    check
-    |> Option.defaultWith (fun () -> failtest "Expected the dependent check to start")
+  let timeout = TimeSpan.FromSeconds(10.)
+  let wait (work: Task<'T>) = work.WaitAsync(timeout).GetAwaiter().GetResult()
+
+  let run (batch: DependentCheckBatch) project target file check =
+    batch.RunCheck(project, target, file, CancellationToken.None, check)
+
+  let publish batch project target file =
+    let mutable published = false
+
+    run batch project target file (fun _ complete ->
+      task {
+        complete ()
+        published <- true
+      })
+    |> wait
+
+    published
+
+  let hold batch project target file =
+    let entered = signal<CancellationToken>()
+    let release = signal<bool>()
+
+    let work =
+      run batch project target file (fun token complete ->
+        task {
+          entered.TrySetResult(token) |> ignore
+          let! success = release.Task.WaitAsync(token)
+
+          if success then
+            complete ()
+        })
+
+    wait entered.Task,
+    (fun success ->
+      release.TrySetResult(success) |> ignore
+      wait work)
 
   testList
     "Overlapping saves"
@@ -31,137 +68,156 @@ let private overlappingSaves =
 
         do
           use later = beginSave admission "B.fs"
+          Expect.isTrue (publish later "App" "net10.0" "Shared.fs") "The newer save published"
 
-          let _, check =
-            later.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs") |> requireCheck
+        Expect.isFalse
+          (publish earlier "App" "net10.0" "Shared.fs")
+          "The completed save covers the earlier obligation after disposal"
 
-          use _check = check
-          check.Complete()
-
-        Expect.isNone
-          (earlier.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs"))
-          "The completed save still takes precedence over an earlier save that reaches the file late"
-
-        Expect.isNone
-          (earlier.TryBeginCheck("App.fsproj", "net10.0", "B.fs"))
-          "The earlier save cannot check the root of the newer save even when that root had no dependent check"
-
+        Expect.isFalse (publish earlier "App" "net10.0" "B.fs") "The newer root has a foreground check"
         use latest = beginSave admission "C.fs"
+        Expect.isTrue (publish latest "App" "net10.0" "Shared.fs") "A fresh save still checks the file")
 
-        let _, check =
-          latest.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs") |> requireCheck
+      for newerPublishes in [ false; true ] do
+        for earlierStartsFirst in [ false; true ] do
+          testCase
+            $"Contested dependent, earlier started first = {earlierStartsFirst}, newer publishes = {newerPublishes}"
+            (fun () ->
+              let admission = DependentCheckAdmission()
+              use earlier = beginSave admission "A.fs"
+              use later = beginSave admission "B.fs"
+              let mutable attempts = 0
+              let mutable earlierPublications = 0
 
-        use _check = check
-        ())
+              let runEarlier () =
+                run earlier "App" "net10.0" "Shared.fs" (fun token complete ->
+                  task {
+                    if Interlocked.Increment(&attempts) = 1 && earlierStartsFirst then
+                      do! Task.Delay(Timeout.Infinite, token)
 
-      testCase "A late save can check a file when the newer check ended before publication" (fun () ->
+                    complete ()
+                    Interlocked.Increment(&earlierPublications) |> ignore
+                  })
+
+              let inFlight = if earlierStartsFirst then Some(runEarlier ()) else None
+              let _, finishLater = hold later "App" "net10.0" "Shared.fs"
+              let waiting = inFlight |> Option.defaultWith runEarlier
+              Expect.isFalse waiting.IsCompleted "The earlier save waits until the newer publication is decided"
+              finishLater newerPublishes
+              wait waiting
+
+              Expect.equal
+                earlierPublications
+                (if newerPublishes then 0 else 1)
+                "Exactly one save covers the obligation"
+
+              Expect.equal
+                attempts
+                ((if earlierStartsFirst then 1 else 0) + earlierPublications)
+                "Only an interrupted attempt is repeated")
+
+      testCase "An acknowledged check is not repeated when its cleanup is interrupted" (fun () ->
         let admission = DependentCheckAdmission()
         use earlier = beginSave admission "A.fs"
+        let mutable attempts = 0
 
-        do
-          use later = beginSave admission "B.fs"
+        let finishing =
+          run earlier "App" "net10.0" "Shared.fs" (fun token complete ->
+            task {
+              attempts <- attempts + 1
+              complete ()
+              do! Task.Delay(Timeout.Infinite, token)
+            })
 
-          let _, pending =
-            later.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs") |> requireCheck
+        use later = beginSave admission "B.fs"
+        let _, finish = hold later "App" "net10.0" "Shared.fs"
+        finish false
+        wait finishing
+        Expect.equal attempts 1 "The initial publication already covered the older save")
 
-          use _pending = pending
+      testCase "An unsuccessful check without a competing save is attempted once" (fun () ->
+        let admission = DependentCheckAdmission()
+        use batch = beginSave admission "A.fs"
+        let mutable calls = 0
 
-          Expect.isNone
-            (earlier.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs"))
-            "An older save cannot supersede a running check"
+        run batch "App" "net10.0" "Shared.fs" (fun _ _ -> task { calls <- calls + 1 })
+        |> wait
 
-          // Editing B cancels that save via its root token. The check exits without publishing.
-          admission.CommitFileChange("B.fs", ignore)
+        Expect.equal calls 1 "A compiler or analyzer failure does not create a retry loop")
 
-        let current, retry =
-          earlier.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs") |> requireCheck
+      testCase "A pending save can be cancelled without waiting for the newer check" (fun () ->
+        let admission = DependentCheckAdmission()
+        use earlier = beginSave admission "A.fs"
+        use later = beginSave admission "B.fs"
+        let current, finish = hold later "App" "net10.0" "Shared.fs"
+        use cancelled = new CancellationTokenSource()
 
-        use _retry = retry
-        Expect.isFalse current.IsCancellationRequested "The surviving save can publish the dependent diagnostics")
+        let pending =
+          earlier.RunCheck("App", "net10.0", "Shared.fs", cancelled.Token, (fun _ _ -> failtest "Unexpected check"))
+
+        cancelled.Cancel()
+
+        try
+          wait pending
+        with :? OperationCanceledException ->
+          ()
+
+        Expect.isTrue pending.IsCanceled "A cancelled waiter returns promptly"
+        Expect.isFalse current.IsCancellationRequested "The newer save continues"
+        finish true)
 
       testCase "A newer save cancels only the matching project and target" (fun () ->
         let admission = DependentCheckAdmission()
         use earlier = beginSave admission "A.fs"
-        let start project target = earlier.TryBeginCheck(project, target, "Shared.fs") |> requireCheck
-        let replaced, check = start "App.fsproj" "net10.0"
-        use _original = check
-        let otherTarget, check = start "App.fsproj" "net9.0"
-        use _otherTarget = check
-        let otherProject, check = start "Lib.fsproj" "net10.0"
-        use _otherProject = check
-
+        let replaced, finishOriginal = hold earlier "App" "net10.0" "Shared.fs"
+        let otherTarget, finishTarget = hold earlier "App" "net9.0" "Shared.fs"
+        let otherProject, finishProject = hold earlier "Lib" "net10.0" "Shared.fs"
         use later = beginSave admission "B.fs"
-
-        let current, check =
-          later.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs") |> requireCheck
-
-        use _current = check
-
-        Expect.isTrue replaced.IsCancellationRequested "The newer save cancels the earlier check"
-        Expect.isFalse current.IsCancellationRequested "The replacement can finish"
-        Expect.isFalse otherTarget.IsCancellationRequested "The shared file still needs checking for the other target"
-
-        Expect.isFalse
-          otherProject.IsCancellationRequested
-          "The shared file still needs checking for the other project")
+        Expect.isTrue (publish later "App" "net10.0" "Shared.fs") "The replacement publishes"
+        Expect.isTrue replaced.IsCancellationRequested "The matching attempt was interrupted"
+        Expect.isFalse otherTarget.IsCancellationRequested "The other target still needs checking"
+        Expect.isFalse otherProject.IsCancellationRequested "The other project still needs checking"
+        finishOriginal false
+        finishTarget true
+        finishProject true)
 
       testCase "A throwing cancellation callback leaves the next save usable" (fun () ->
         let admission = DependentCheckAdmission()
         use earlier = beginSave admission "A.fs"
-
-        let original, first =
-          earlier.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs") |> requireCheck
-
-        use _first = first
+        let original, finishOriginal = hold earlier "App" "net10.0" "Shared.fs"
 
         use _registration =
           original.Register(fun () -> invalidOp "Failing cancellation callback")
 
-        let other, second =
-          earlier.TryBeginCheck("Lib.fsproj", "net10.0", "Shared.fs") |> requireCheck
-
-        use _second = second
-
+        let other, finishOther = hold earlier "Lib" "net10.0" "Shared.fs"
         use later = beginSave admission "Shared.fs"
-        Expect.isTrue original.IsCancellationRequested "The check with the throwing callback is canceled"
-        Expect.isTrue other.IsCancellationRequested "The other project check is also canceled"
-
-        let current, replacement =
-          later.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs") |> requireCheck
-
-        use _replacement = replacement
-        Expect.isFalse current.IsCancellationRequested "The next save can analyze the file")
+        Expect.isTrue original.IsCancellationRequested "The check with the throwing callback is cancelled"
+        Expect.isTrue other.IsCancellationRequested "The other project check is also cancelled"
+        Expect.isTrue (publish later "App" "net10.0" "Shared.fs") "The next save can analyze the file"
+        finishOriginal false
+        finishOther false)
 
       testCase "A foreground edit supersedes both running and pending checks for its file" (fun () ->
         let admission = DependentCheckAdmission()
         use earlier = beginSave admission "A.fs"
+        let original, finishOriginal = hold earlier "App" "net10.0" "Shared.fs"
+        let unrelated, finishOther = hold earlier "App" "net10.0" "Other.fs"
+        use later = beginSave admission "B.fs"
+        let _, finishLater = hold later "Lib" "net9.0" "Shared.fs"
 
-        let original, check =
-          earlier.TryBeginCheck("App.fsproj", "net10.0", "Shared.fs") |> requireCheck
-
-        use _original = check
-
-        let unrelated, check =
-          earlier.TryBeginCheck("App.fsproj", "net10.0", "Other.fs") |> requireCheck
-
-        use _unrelated = check
+        let waiting =
+          run earlier "Lib" "net9.0" "Shared.fs" (fun _ _ -> failtest "An older save checked the edited file")
 
         admission.CommitFileChange("Shared.fs", ignore)
-
         Expect.isTrue original.IsCancellationRequested "The edit cancels the active check for its file"
         Expect.isFalse unrelated.IsCancellationRequested "An edit does not interrupt checks for other files"
+        finishLater false
+        finishOriginal false
+        finishOther true
+        wait waiting
 
-        Expect.isNone
-          (earlier.TryBeginCheck("Lib.fsproj", "net9.0", "Shared.fs"))
-          "An older save cannot start a pending check for the edited file in another context"
-
-        use later = beginSave admission "B.fs"
-
-        let token, check =
-          later.TryBeginCheck("Lib.fsproj", "net9.0", "Shared.fs") |> requireCheck
-
-        use _current = check
-        Expect.isFalse token.IsCancellationRequested "A save that starts after the edit can check that file")
+        use latest = beginSave admission "B.fs"
+        Expect.isTrue (publish latest "Lib" "net9.0" "Shared.fs") "A save after the edit can check that file")
     ]
 
 let sourceCommitOrder workspaceLoader (sourceTextFactory: FsAutoComplete.ISourceTextFactory) transparent =
@@ -233,6 +289,119 @@ let sourceCommitOrder workspaceLoader (sourceTextFactory: FsAutoComplete.ISource
         "The last committed source removed hello, so its closed dependent must report FS0039"
     })
 
+let interruptedSave workspaceLoader (sourceTextFactory: FsAutoComplete.ISourceTextFactory) transparent =
+  testCaseAsync
+    "A closed dependent is diagnosed when a preempting save is cancelled before publishing"
+    (async {
+      let root =
+        Path.Combine(__SOURCE_DIRECTORY__, "TestCases", "DependentFileChecking", "SameProject")
+
+      let timeout = TimeSpan.FromSeconds(45.)
+      let arrivals = [| signal<unit>(); signal<unit>() |]
+      use release = new ManualResetEventSlim()
+      let mutable armed = false
+      let mutable reads = 0
+
+      let factory =
+        { new FsAutoComplete.ISourceTextFactory with
+            member _.Create(file, text: string) =
+              if Volatile.Read(&armed) && Path.GetFileName(string file) = "B.fs" then
+                let index = Interlocked.Increment(&reads) - 1
+
+                if index < arrivals.Length then
+                  arrivals[index].SetResult(())
+
+                  if not (release.Wait(timeout)) then
+                    failtest "Timed out waiting for the newer save to be cancelled"
+
+              sourceTextFactory.Create(file, text)
+
+            member _.Create(file, stream: Stream) = sourceTextFactory.Create(file, stream)
+        }
+
+      // Keep both dependent workers in source acquisition before either can publish.
+      let setting = "FSAC_DEPENDENT_CHECK_CONCURRENCY"
+      let previous = Environment.GetEnvironmentVariable(setting)
+
+      let lsp, events =
+        try
+          Environment.SetEnvironmentVariable(setting, "4")
+          createAdaptiveServer workspaceLoader factory transparent
+        finally
+          Environment.SetEnvironmentVariable(setting, previous)
+
+      use server = lsp
+
+      let cached =
+        Server.createForPreparedProjects (Some root) defaultConfigDto (fun () -> server, events)
+
+      let! olderRoot, _ = Server.openDocument "A.fs" cached
+      use olderRoot = olderRoot
+      let! newerRoot, _ = Server.openDocument "Foreground.fs" cached
+      use newerRoot = newerRoot
+      let reports = Collections.Concurrent.ConcurrentQueue<Diagnostic array>()
+
+      use _subscription =
+        events |> fileDiagnostics "B.fs" |> Observable.subscribe reports.Enqueue
+
+      let save identifier text =
+        server.TextDocumentDidSave
+          {
+            TextDocument = identifier
+            Text = Some text
+          }
+        |> Async.StartAsTask
+
+      Volatile.Write(&armed, true)
+
+      let older =
+        save olderRoot.TextDocumentIdentifier "namespace SameProject\nmodule A =\n    let renamed = 0\n"
+
+      try
+        do! arrivals[0].Task.WaitAsync(timeout) |> Async.AwaitTask
+
+        let newer =
+          save newerRoot.TextDocumentIdentifier (File.ReadAllText newerRoot.FilePath)
+
+        try
+          do! arrivals[1].Task.WaitAsync(timeout) |> Async.AwaitTask
+
+          do!
+            server.TextDocumentDidChange
+              {
+                TextDocument =
+                  {
+                    Uri = newerRoot.Uri
+                    Version = newerRoot.Version + 1
+                  }
+                ContentChanges =
+                  [|
+                    U2.C2
+                      {
+                        Text = "namespace SameProject\nmodule Foreground =\n    let initial = 1\n"
+                      }
+                  |]
+              }
+            |> Async.StartAsTask
+            |> fun change -> change.WaitAsync(timeout) |> Async.AwaitTask
+        finally
+          release.Set()
+          newer.WaitAsync(timeout).GetAwaiter().GetResult()
+      finally
+        release.Set()
+        older.WaitAsync(timeout).GetAwaiter().GetResult()
+
+      let published = reports.ToArray()
+
+      Expect.isTrue
+        (published
+         |> Array.tryLast
+         |> Option.exists (Array.exists (fun d -> d.Code = Some(U2.C1 39) && d.Message.Contains("hello"))))
+        $"The closed dependent must report FS0039 for the still-broken older root ({reads} reads, {published.Length} publications)"
+
+      Expect.isGreaterThanOrEqual reads 3 "The surviving save read the closed dependent again"
+    })
+
 let tests state =
   let sameProjectRoot =
     Path.Combine(__SOURCE_DIRECTORY__, "TestCases", "DependentFileChecking", "SameProject")
@@ -247,7 +416,7 @@ let tests state =
   testList
     (nameof DependentFileChecking)
     [
-      overlappingSaves
+      overlappingSaves ()
       testList
         "SameProject"
         [
