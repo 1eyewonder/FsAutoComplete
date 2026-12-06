@@ -422,6 +422,174 @@ let interruptedSave workspaceLoader (sourceTextFactory: FsAutoComplete.ISourceTe
       Expect.isGreaterThanOrEqual reads 3 "The surviving save read the closed dependent again"
     })
 
+type private PublicationFailure =
+  | Healthy
+  | CompilerDiagnostics
+  | AnalyzerDiagnostics
+  | DocumentAnalyzed
+
+let private checkPublication
+  failure
+  workspaceLoader
+  (sourceTextFactory: FsAutoComplete.ISourceTextFactory)
+  transparent
+  =
+  testCaseAsync
+    (string failure)
+    (async {
+      let root =
+        Path.Combine(__SOURCE_DIRECTORY__, "TestCases", "DependentFileChecking", "SameProject")
+
+      let timeout = TimeSpan.FromSeconds(45.)
+      let arrivals = [| signal<unit>(); signal<unit>() |]
+      use release = new ManualResetEventSlim()
+      let mutable armed = false
+      let mutable reads = 0
+
+      let factory =
+        { new FsAutoComplete.ISourceTextFactory with
+            member _.Create(file, text: string) =
+              if Volatile.Read(&armed) && Path.GetFileName(string file) = "B.fs" then
+                let index = Interlocked.Increment(&reads) - 1
+
+                if index < arrivals.Length then
+                  arrivals[index].SetResult(())
+
+                  if index = 0 && not (release.Wait(timeout)) then
+                    failtest "Timed out waiting for the newer save to finish"
+
+              sourceTextFactory.Create(file, text)
+
+            member _.Create(file, stream: Stream) = sourceTextFactory.Create(file, stream)
+        }
+
+      // Hold the earlier read until the newer save has completed and either delivered or lost the diagnostic.
+      let setting = "FSAC_DEPENDENT_CHECK_CONCURRENCY"
+      let previous = Environment.GetEnvironmentVariable(setting)
+
+      use events = new Cacher<string * obj>()
+      let mutable attempts = 0
+      let mutable analyzed = 0
+      let mutable analyzedAttempts = 0
+
+      let notify name payload =
+        async {
+          if armed && name = "textDocument/publishDiagnostics" then
+            let p = unbox<PublishDiagnosticsParams> payload
+
+            if
+              p.Uri.EndsWith("/B.fs", StringComparison.OrdinalIgnoreCase)
+              && p.Diagnostics |> Array.exists (fun d -> d.Code = Some(U2.C1 39))
+            then
+              let attempt = Interlocked.Increment(&attempts)
+
+              if
+                (attempt = 1 && failure = CompilerDiagnostics)
+                || (attempt = 2 && failure = AnalyzerDiagnostics)
+              then
+                raise (IOException("Injected transient diagnostic send failure"))
+
+          if armed && name = "fsharp/documentAnalyzed" then
+            let p = unbox<FsAutoComplete.LspHelpers.DocumentAnalyzedNotification> payload
+
+            if p.TextDocument.Uri.EndsWith("/B.fs", StringComparison.OrdinalIgnoreCase) then
+              if Interlocked.Increment(&analyzedAttempts) = 1 && failure = DocumentAnalyzed then
+                raise (IOException("Injected transient documentAnalyzed failure"))
+
+              Interlocked.Increment(&analyzed) |> ignore
+
+          return! record events name payload
+        }
+
+      let requests =
+        { new Ionide.LanguageServerProtocol.Server.ClientRequestSender with
+            member _.Send name payload = record events name payload
+        }
+
+      let client = new FSharpLspClient(notify, requests)
+
+      use server =
+        try
+          Environment.SetEnvironmentVariable(setting, "4")
+          new AdaptiveFSharpLspServer(workspaceLoader (), client, factory, transparent) :> IFSharpLspServer
+        finally
+          Environment.SetEnvironmentVariable(setting, previous)
+
+      let config =
+        { defaultConfigDto with
+            UnusedOpensAnalyzer = Some(failure = AnalyzerDiagnostics)
+            UnusedDeclarationsAnalyzer = Some false
+            SimplifyNameAnalyzer = Some false
+            UnnecessaryParenthesesAnalyzer = Some false
+            EnableAnalyzers = Some false
+        }
+
+      let cached =
+        Server.createForPreparedProjects (Some root) config (fun () -> server, events :> ClientEvents)
+
+      let! olderRoot, _ = Server.openDocument "A.fs" cached
+      use olderRoot = olderRoot
+      let! newerRoot, _ = Server.openDocument "Foreground.fs" cached
+      use newerRoot = newerRoot
+      let reports = Collections.Concurrent.ConcurrentQueue<Diagnostic array>()
+
+      use _subscription =
+        events |> fileDiagnostics "B.fs" |> Observable.subscribe reports.Enqueue
+
+      let save identifier text =
+        server.TextDocumentDidSave
+          {
+            TextDocument = identifier
+            Text = Some text
+          }
+        |> Async.StartAsTask
+
+      Volatile.Write(&armed, true)
+
+      let older =
+        save olderRoot.TextDocumentIdentifier "namespace SameProject\nmodule A =\n    let renamed = 0\n"
+
+      try
+        do! arrivals[0].Task.WaitAsync(timeout) |> Async.AwaitTask
+
+        let newer =
+          save newerRoot.TextDocumentIdentifier (File.ReadAllText newerRoot.FilePath)
+
+        do! arrivals[1].Task.WaitAsync(timeout) |> Async.AwaitTask
+        do! newer.WaitAsync(timeout) |> Async.AwaitTask
+      finally
+        release.Set()
+        older.WaitAsync(timeout).GetAwaiter().GetResult()
+
+      let published = reports.ToArray()
+
+      Expect.isTrue
+        (published
+         |> Array.tryLast
+         |> Option.exists (Array.exists (fun d -> d.Code = Some(U2.C1 39) && d.Message.Contains("hello"))))
+        $"The closed dependent must report FS0039 for the still-broken older root ({reads} reads, {attempts} attempted sends, {published.Length} delivered, {analyzed} analyzed)"
+
+      Expect.equal analyzed 1 "Only the fully delivered analysis is announced"
+
+      let expectedAttempts =
+        match failure with
+        | Healthy -> 1
+        | CompilerDiagnostics
+        | DocumentAnalyzed -> 2
+        | AnalyzerDiagnostics -> 4
+
+      Expect.equal attempts expectedAttempts "A failed delivery allows exactly one older check to finish"
+    })
+
+
+let failedPublication workspaceLoader sourceTextFactory transparent =
+  testList
+    "Save delivery fault injection"
+    [
+      for failure in [ Healthy; CompilerDiagnostics; AnalyzerDiagnostics; DocumentAnalyzed ] do
+        checkPublication failure workspaceLoader sourceTextFactory transparent
+    ]
+
 let tests state =
   let sameProjectRoot =
     Path.Combine(__SOURCE_DIRECTORY__, "TestCases", "DependentFileChecking", "SameProject")

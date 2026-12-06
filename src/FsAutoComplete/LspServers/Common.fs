@@ -59,13 +59,13 @@ module AcknowledgedNotification =
     Async.FromContinuations(fun (_, _, cancellation) -> cancellation (OperationCanceledException ct))
 
   let triggerAndWait
-    (notifications: Event<'notification * CancellationToken * TaskCompletionSource<unit> option>)
+    (notifications: Event<'notification * CancellationToken * TaskCompletionSource<'ack> option>)
     (notification: 'notification)
     (ct: CancellationToken)
     =
     async {
       let completion =
-        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        TaskCompletionSource<'ack>(TaskCreationOptions.RunContinuationsAsynchronously)
 
       let gate = obj ()
       let mutable cancellationRequested = false
@@ -88,7 +88,7 @@ module AcknowledgedNotification =
         return! canceled ct
       else
         try
-          do! completion.Task |> Async.AwaitTask
+          return! completion.Task |> Async.AwaitTask
         with :? OperationCanceledException ->
           return! canceled ct
     }

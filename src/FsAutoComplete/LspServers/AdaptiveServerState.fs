@@ -231,6 +231,7 @@ type FileHasBeenChecked =
     Options: LoadedProject
     CompilerOptions: CompilerProjectOption
     ParseAndCheckResults: ParseAndCheckResults
+    CompilerDiagnosticsPublished: bool
     VolatileFile: VolatileFile
     CancellationToken: CancellationToken
   }
@@ -487,7 +488,7 @@ type AdaptiveState
   do disposables.Add diagnosticCollections
 
   let notifications =
-    Event<NotificationEvent * CancellationToken * TaskCompletionSource<unit> option>()
+    Event<NotificationEvent * CancellationToken * TaskCompletionSource<bool> option>()
 
   let triggerNotification notification ct = notifications.Trigger(notification, ct, None)
 
@@ -595,7 +596,7 @@ type AdaptiveState
 
   let typecheckLocker = new SemaphoreSlim(typecheckLimit, typecheckLimit)
 
-  let builtInCompilerAnalyzers config (file: VolatileFile) (tyRes: ParseAndCheckResults) =
+  let builtInCompilerAnalyzers publish config (file: VolatileFile) (tyRes: ParseAndCheckResults) =
     let filePath = file.FileName
     let filePathUntag = UMX.untag filePath
     let source = file.Source
@@ -617,10 +618,7 @@ type AdaptiveState
             UnusedOpens.getUnusedOpens (tyRes.GetCheckResults, getSourceLine)
             |> Async.withCancellation batch.CancellationToken
 
-          do!
-            triggerNotificationAndWait
-              (NotificationEvent.UnusedOpens(filePath, (unused |> List.toArray), file.Version))
-              ct
+          do! publish (NotificationEvent.UnusedOpens(filePath, (unused |> List.toArray), file.Version)) ct
         with
         | :? OperationCanceledException -> logger.debug (Log.setMessage "checkUnusedOpens cancelled")
         | e -> logger.error (Log.setMessage "checkUnusedOpens failed" >> Log.addExn e)
@@ -643,7 +641,7 @@ type AdaptiveState
 
           let unused = unused |> Seq.toArray
 
-          do! triggerNotificationAndWait (NotificationEvent.UnusedDeclarations(filePath, unused, file.Version)) ct
+          do! publish (NotificationEvent.UnusedDeclarations(filePath, unused, file.Version)) ct
         with
         | :? OperationCanceledException -> logger.debug (Log.setMessage "checkUnusedDeclarations cancelled")
         | e -> logger.error (Log.setMessage "checkUnusedDeclarations failed" >> Log.addExn e)
@@ -663,7 +661,7 @@ type AdaptiveState
             |> Async.withCancellation batch.CancellationToken
 
           let simplified = Array.ofSeq simplified
-          do! triggerNotificationAndWait (NotificationEvent.SimplifyNames(filePath, simplified, file.Version)) ct
+          do! publish (NotificationEvent.SimplifyNames(filePath, simplified, file.Version)) ct
         with
         | :? OperationCanceledException -> logger.debug (Log.setMessage "checkSimplifiedNames cancelled")
         | e -> logger.error (Log.setMessage "checkSimplifiedNames failed" >> Log.addExn e)
@@ -701,7 +699,7 @@ type AdaptiveState
           batch.CancellationToken.ThrowIfCancellationRequested()
 
           do!
-            triggerNotificationAndWait
+            publish
               (NotificationEvent.UnnecessaryParentheses(filePath, Array.ofSeq unnecessaryParentheses, file.Version))
               ct
         with
@@ -753,6 +751,7 @@ type AdaptiveState
     | _ -> ValueNone
 
   let runAnalyzers
+    publish
     (config: FSharpConfig)
     (analyzerPaths: string array)
     (parseAndCheck: ParseAndCheckResults)
@@ -819,7 +818,7 @@ type AdaptiveState
               |> Async.withCancellation progress.CancellationToken
 
             let! ct = Async.CancellationToken
-            do! triggerNotificationAndWait (NotificationEvent.AnalyzerMessage(res, file, volatileFile.Version)) ct
+            do! publish (NotificationEvent.AnalyzerMessage(res, file, volatileFile.Version)) ct
 
             Loggers.analyzers.info (Log.setMessageI $"end analysis of {file:file}")
 
@@ -834,7 +833,7 @@ type AdaptiveState
 
 
 
-  let handleCommandEvents (n: NotificationEvent, ct: CancellationToken, completion: TaskCompletionSource<unit> option) =
+  let handleCommandEvents (n: NotificationEvent, ct: CancellationToken, completion: TaskCompletionSource<bool> option) =
     try
       async {
 
@@ -1059,6 +1058,7 @@ type AdaptiveState
               }
               |> lspClient.NotifyTestDetected
 
+          completion |> Option.iter (fun value -> value.TrySetResult(true) |> ignore)
         with ex ->
           logger.error (
             Log.setMessage "Exception while handling command event {evt}: {ex}"
@@ -1066,7 +1066,7 @@ type AdaptiveState
             >> Log.addContext "ex" ex.Message
           )
 
-        completion |> Option.iter (fun value -> value.TrySetResult() |> ignore)
+          completion |> Option.iter (fun value -> value.TrySetResult(false) |> ignore)
       }
       |> fun work -> Async.StartImmediate(work, ct)
     with :? OperationCanceledException ->
@@ -1479,13 +1479,24 @@ type AdaptiveState
   let analyzeCheckedFile onPublished (checkedFile: FileHasBeenChecked) =
     async {
       try
+        let mutable analyzerDiagnosticsPublished = true
+
+        let publish notification ct =
+          async {
+            let! delivered = triggerNotificationAndWait notification ct
+
+            if not delivered then
+              Volatile.Write(&analyzerDiagnosticsPublished, false)
+          }
+
         if checkedFile.VolatileFile.Source.Length > 0 then
           let config = config |> AVal.force
           let analyzerPaths = analyzerPaths |> AVal.force
-          do! builtInCompilerAnalyzers config checkedFile.VolatileFile checkedFile.ParseAndCheckResults
+          do! builtInCompilerAnalyzers publish config checkedFile.VolatileFile checkedFile.ParseAndCheckResults
 
           do!
             runAnalyzers
+              publish
               config
               analyzerPaths
               checkedFile.ParseAndCheckResults
@@ -1493,17 +1504,18 @@ type AdaptiveState
               checkedFile.Options
               checkedFile.CompilerOptions
 
-        do!
-          lspClient.NotifyDocumentAnalyzed
-            {
-              TextDocument =
-                {
-                  Uri = checkedFile.VolatileFile.FileName |> Path.LocalPathToUri
-                  Version = checkedFile.VolatileFile.Version
-                }
-            }
+        if analyzerDiagnosticsPublished then
+          do!
+            lspClient.NotifyDocumentAnalyzed
+              {
+                TextDocument =
+                  {
+                    Uri = checkedFile.VolatileFile.FileName |> Path.LocalPathToUri
+                    Version = checkedFile.VolatileFile.Version
+                  }
+              }
 
-        onPublished ()
+          onPublished ()
       with
       | :? OperationCanceledException -> ()
       | ex -> logger.error (Log.setMessage "Analyzing a checked file failed" >> Log.addExn ex)
@@ -2070,7 +2082,8 @@ type AdaptiveState
           |> Array.distinctBy (fun e ->
             e.Severity, e.ErrorNumber, e.StartLine, e.StartColumn, e.EndLine, e.EndColumn, e.Message)
 
-        do! triggerNotificationAndWait (NotificationEvent.ParseError(errors, file.Source.FileName, file.Version)) ct
+        let! delivered =
+          triggerNotificationAndWait (NotificationEvent.ParseError(errors, file.Source.FileName, file.Version)) ct
 
         return
           Ok
@@ -2078,6 +2091,7 @@ type AdaptiveState
               Options = options
               CompilerOptions = compilerOptions
               ParseAndCheckResults = parseAndCheck
+              CompilerDiagnosticsPublished = delivered
               VolatileFile = file
               CancellationToken = ct
             }
@@ -2086,7 +2100,10 @@ type AdaptiveState
   let withFileAnalysis (analyze: FileHasBeenChecked -> Async<unit>) (check: Async<Result<FileHasBeenChecked, string>>) =
     asyncResult {
       let! checkedFile = check
-      do! analyze checkedFile
+
+      if checkedFile.CompilerDiagnosticsPublished then
+        do! analyze checkedFile
+
       return checkedFile.ParseAndCheckResults
     }
 
