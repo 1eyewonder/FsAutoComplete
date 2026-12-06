@@ -311,6 +311,28 @@ let private fileDocTests =
             TipFormatter.TipFormatterResult.None
             "unknown signature")
 
+      testCase "a malformed trailing member preserves complete documentation"
+      <| fun _ ->
+        let prefix =
+          """    <member name="T:Good"><summary>First <c>symbol</c>.</summary></member>"""
+
+        let malformed =
+          """    <member name="T:Bad"><summary>Trailing symbol</something></member>"""
+
+        withMembers prefix (fun good ->
+          let expected = getDoc (good "T:Good")
+          Expect.stringContains expected "First `symbol`." "the well-formed control renders inline code"
+
+          withMembers (prefix + "\n" + malformed) (fun doc ->
+            let format name = TipFormatter.formatDocumentationFromXmlDoc (doc name) false (fun _ -> None)
+
+            Expect.equal
+              (format "T:Good")
+              (TipFormatter.TipFormatterResult.Success expected)
+              "the complete member renders in full despite the malformed tail"
+
+            Expect.equal (format "T:Bad") TipFormatter.TipFormatterResult.None "discard the incomplete member"))
+
       testCase "concurrent first requests all see the populated index"
       <| fun _ ->
         let members =

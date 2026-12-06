@@ -1337,24 +1337,28 @@ let private readXmlDoc (reader: XmlReader) =
         // The assembly element is indented one level in generated documentation.
         indentationSize <- lineInfo.LinePosition - 2
       | "member" ->
-        let key = reader.GetAttribute("name")
-        let xmlSpace = reader.XmlSpace
-        use subtree = reader.ReadSubtree()
-        subtree.Read() |> ignore
-        let xml = subtree.ReadOuterXml()
-        // ReadSubtree leaves the outer reader on the closing tag. Its column
-        // determines how much indentation the formatter strips from code samples.
-        if not (isNull key) then
-          let fragment =
-            {
-              Xml = xml
-              Space = xmlSpace
-              IndentationSize = indentationSize
-              ColumnOffset = lineInfo.LinePosition - 3
-            }
-          // As before, the last valid entry wins for duplicate signatures.
-          if not (members.TryAdd(key, fragment)) && fragment.Parse().IsSome then
-            members[key] <- fragment
+        try
+          let key = reader.GetAttribute("name")
+          let xmlSpace = reader.XmlSpace
+          use subtree = reader.ReadSubtree()
+          subtree.Read() |> ignore
+          let xml = subtree.ReadOuterXml()
+          // ReadSubtree leaves the outer reader on the closing tag. Its column
+          // determines how much indentation the formatter strips from code samples.
+          if not (isNull key) then
+            let fragment =
+              {
+                Xml = xml
+                Space = xmlSpace
+                IndentationSize = indentationSize
+                ColumnOffset = lineInfo.LinePosition - 3
+              }
+            // As before, the last valid entry wins for duplicate signatures.
+            if not (members.TryAdd(key, fragment)) && fragment.Parse().IsSome then
+              members[key] <- fragment
+        with :? XmlException ->
+          // A malformed member ends the scan. Keep the complete members already indexed.
+          ()
       | _ -> ()
 
   XmlDocIndex(members)
