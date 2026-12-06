@@ -423,6 +423,7 @@ let generalTests =
       FsProjEditorTests.allTests
       FsAutoComplete.Tests.Lsp.AdaptiveExtensionsTests.tests
       FsAutoComplete.Tests.Lsp.TimeoutTests.tests
+      FsAutoComplete.Tests.Lsp.ProjectCacheClearTests.tests
       FsAutoComplete.Tests.Lsp.WorkspaceLoadFailureTests.tests sourceTextFactory
       FsAutoComplete.Tests.Lsp.OlderSdkTests.tests
       decompilerTests

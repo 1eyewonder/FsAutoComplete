@@ -41,6 +41,32 @@ open FsAutoComplete.ProjectWorkspace
 open FSharp.Analyzers.SDK
 open Serilog.Extensions.Logging
 
+module internal ProjectCacheClear =
+  let prepare clear projects checker =
+    AVal.map2
+      (fun options checker ->
+        // Each observed options/checker pair owns one clear, including callers racing on the same adaptive update.
+        let gate = obj ()
+        let mutable attempt: Task = null
+
+        fun (cancellation: CancellationToken) ->
+          task {
+            cancellation.ThrowIfCancellationRequested()
+
+            let shared =
+              lock gate (fun () ->
+                if isNull attempt || attempt.IsFaulted || attempt.IsCanceled then
+                  // FCS can wait for finalizers. Run this outside the adaptive object's evaluation lock.
+                  attempt <- Task.Run(Action(fun () -> clear checker))
+
+                attempt)
+
+            do! shared.WaitAsync(cancellation)
+            return options
+          })
+      projects
+      checker
+
 /// <summary>Handle tracking in-flight ServerProgressReport and allow cancellation of actions if a client decides to.</summary>
 type ServerProgressLookup() =
   // This is a dictionary of all the progress reports that are currently active
@@ -1300,11 +1326,13 @@ type AdaptiveState
 
         // need to bind to a single value to keep the threadpool from being exhausted as LoadingProjects can be a long running operation
         // and when other adaptive values await on this, the scheduler won't block those other tasks
-        let! projects = loadProjects loader binlogConfig projects |> AMap.toAVal
+        let pending =
+          ProjectCacheClear.prepare
+            (fun (c: FSharpCompilerServiceChecker) -> c.ClearCaches())
+            (loadProjects loader binlogConfig projects |> AMap.toAVal)
+            checker
 
-        and! checker = checker
-        checker.ClearCaches()
-        return projects
+        return! pending |> AsyncAVal.ofAVal |> AsyncAVal.map (fun run ct -> run ct)
     }
 
 

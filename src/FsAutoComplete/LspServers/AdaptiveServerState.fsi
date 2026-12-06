@@ -18,6 +18,10 @@ open IcedTasks
 open FsAutoComplete.FCSPatches
 open FsAutoComplete.Lsp
 
+module internal ProjectCacheClear =
+  val prepare:
+    clear: ('Checker -> unit) -> projects: aval<'Options> -> checker: aval<'Checker> -> aval<CancellableTask<'Options>>
+
 [<RequireQualifiedAccess>]
 type WorkspaceChosen =
   | Projs of HashSet<string<LocalPath>>
