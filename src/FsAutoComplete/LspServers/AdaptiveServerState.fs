@@ -1591,6 +1591,14 @@ type AdaptiveState
 
     SharedFileSystem.register filesystemShim |> disposables.Add
 
+  let detectTestsAfterParse options parse =
+    async {
+      let! result = parse
+      let! ct = Async.CancellationToken
+      fileParsed.Trigger(result, options, ct)
+      return result
+    }
+
   /// <summary>Parses a source code for a file and caches the results. Returns an AST that can be traversed for various features.</summary>
   /// <param name="checker">The FSharpCompilerServiceChecker.</param>
   /// <param name="file">The source to be parsed.</param>
@@ -1603,19 +1611,11 @@ type AdaptiveState
     (compilerOptions: CompilerProjectOption)
     (isOpen: bool)
     =
-    async {
-      let! result =
-        match compilerOptions with
-        // The transparent compiler keeps a parse with the snapshot for the type check.
-        // An open file is type checked, so it is parsed with the snapshot to not parse it twice.
-        | CompilerProjectOption.TransparentCompiler snap when isOpen -> checker.ParseFile(file.FileName, snap)
-        | _ -> checker.ParseFile(file.FileName, file.Source, compilerOptions)
-
-      let! ct = Async.CancellationToken
-      fileParsed.Trigger(result, compilerOptions, ct)
-      return result
-    }
-
+    match compilerOptions with
+    // The transparent compiler keeps a parse with the snapshot for the type check.
+    | CompilerProjectOption.TransparentCompiler snap when isOpen -> checker.ParseFile(file.FileName, snap)
+    | _ -> checker.ParseFile(file.FileName, file.Source, compilerOptions)
+    |> detectTestsAfterParse compilerOptions
 
   /// <summary>Parses the files of the test projects in the workspace, to find their tests.</summary>
   let parseAllFiles () =
@@ -2229,11 +2229,44 @@ type AdaptiveState
 
   let allFilesToDeclarations =
     asyncAVal {
-      let! allFilesParsed = allFilesParsed
+      let! projectsByFile = sourceFileToProjectOptions
+      and! parsed = allFilesParsed
 
-      return
-        allFilesParsed
-        |> AMap.map (fun _k v -> v |> AsyncAVal.mapResult (fun p _ -> p.GetNavigationItems().Declarations))
+      let closedFiles =
+        projectsByFile
+        |> AMap.map (fun path projects ->
+          asyncAVal {
+            let! touched = AdaptiveFile.GetLastWriteTimeUtc(UMX.untag path)
+            and! selectProject = projectSelector
+            and! (checker: FSharpCompilerServiceChecker) = checker
+
+            match selectProject.FindProject(path, projects) with
+            | Error reason -> return Error reason
+            | Ok project ->
+              let! options = project.FSharpProjectCompilerOptions
+
+              // The cached value holds only navigation items. Keep both the closed source and its AST
+              // inside this operation so the workspace index releases them after extracting declarations.
+              return!
+                async {
+                  let! file = createVolatileFileFromDisk touched path
+
+                  let! result =
+                    checker.ParseFile(path, file.Source, options, cache = false)
+                    |> detectTestsAfterParse options
+
+                  return Ok(result.GetNavigationItems().Declarations)
+                }
+          })
+
+      let openFiles =
+        openFilesReadOnly
+        |> AMap.map (fun path _ ->
+          parsed
+          |> AMapAsync.tryFindAndFlattenR $"No parse results found for {path}" path
+          |> AsyncAVal.mapResult (fun p _ -> p.GetNavigationItems().Declarations))
+
+      return AMap.union closedFiles openFiles
     }
 
   let getAllDeclarations () =

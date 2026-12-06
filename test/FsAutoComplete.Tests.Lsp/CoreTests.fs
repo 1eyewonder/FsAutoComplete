@@ -236,6 +236,81 @@ let workspaceSymbolTest state =
   testList
     "Workspace Symbols Tests"
     [
+      let project =
+        Path.Combine(__SOURCE_DIRECTORY__, "TestCases", "DependentFileChecking", "SameProject")
+
+      serverTestListForPreparedProjects "Project symbol overlays" state defaultConfigDto (Some project) (fun server ->
+        [
+          testCaseAsync
+            "Closing an edited document restores its disk navigation items"
+            (async {
+              let! active = server
+
+              let find query =
+                async {
+                  let! response =
+                    active.Server.WorkspaceSymbol
+                      {
+                        Query = query
+                        WorkDoneToken = None
+                        PartialResultToken = None
+                      }
+
+                  match response with
+                  | Ok(Some(U2.C2 items)) -> return items
+                  | other -> return failtestf "Expected workspace symbols, got %A" other
+                }
+
+              let! before = find "hello"
+              let! doc, _ = Server.openDocument "A.fs" server
+              let source = "module Overlay\nlet OverlayWitness = 1"
+              let! _ = Document.changeTextTo source doc
+              let! current = find "Overlay.OverlayWitness"
+              let witness = Array.exactlyOne current
+
+              Expect.equal
+                (witness.Name, witness.ContainerName, witness.Kind)
+                ("OverlayWitness", Some "Overlay", SymbolKind.Field)
+                "The open buffer supplies this symbol"
+
+              match witness.Location with
+              | U2.C1 location ->
+                Expect.equal
+                  (location.Uri,
+                   location.Range.Start.Line,
+                   location.Range.Start.Character,
+                   location.Range.End.Line,
+                   location.Range.End.Character)
+                  (doc.Uri, 1u, 4u, 1u, uint32 "let OverlayWitness = 1".Length)
+                  "The location covers the active binding"
+              | _ -> failtest "Expected a resolved symbol location"
+
+              let forDocument (s: WorkspaceSymbol) =
+                match s.Location with
+                | U2.C1 loc -> loc.Uri = doc.Uri
+                | _ -> false
+
+              let expected = before |> Array.filter forDocument
+              Expect.isNonEmpty expected "The closed source originally declared hello"
+              let! shadowed = find "hello"
+
+              Expect.isEmpty
+                (shadowed |> Array.filter forDocument)
+                "Disk declarations are hidden while the document is open"
+
+              do! Document.close doc
+              let! after = find "hello"
+
+              Expect.equal
+                (after |> Array.filter forDocument)
+                expected
+                "Closing restores the original navigation tuples"
+
+              let! stale = find "OverlayWitness"
+              Expect.isEmpty stale "Symbols from the discarded overlay disappear"
+            })
+        ])
+
       testCaseAsync "Get Workspace Symbols Using Filename of Script File as Query"
       <| async {
         let! server, _path = server
