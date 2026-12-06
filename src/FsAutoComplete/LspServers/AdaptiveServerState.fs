@@ -1106,6 +1106,19 @@ type AdaptiveState
         return Ionide.ProjInfo.BinaryLogGeneration.Within(DirectoryInfo(Path.Combine(rootPath, ".ionide")))
     }
 
+  let projectPathKey (file: string) : string<LocalPath> =
+    let path = Path.GetFullPath file
+    // An encoded drive colon in a file URI can yield a lowercase drive letter while a native path retains uppercase.
+    if
+      OperatingSystem.IsWindows()
+      && path.Length > 1
+      && path[1] = ':'
+      && Char.IsUpper(path[0])
+    then
+      string (Char.ToLowerInvariant(path[0])) + path.Substring(1) |> UMX.tag
+    else
+      UMX.tag path
+
   let workspacePaths: ChangeableValue<WorkspaceChosen> =
     cval WorkspaceChosen.NotChosen
 
@@ -2944,21 +2957,7 @@ type AdaptiveState
         | WorkspaceChosen.NotChosen -> WorkspaceChosen.NotChosen
         | WorkspaceChosen.Projs projects ->
           // MSBuild returns project references with native separators. Use the same keys for editor-supplied roots.
-          projects
-          |> HashSet.map (fun file ->
-            let path = Path.GetFullPath(UMX.untag file)
-            // File URIs with an escaped drive colon decode to a lowercase drive letter in FSAC.
-            if
-              OperatingSystem.IsWindows()
-              && path.Length > 1
-              && path[1] = ':'
-              && Char.IsUpper(path[0])
-            then
-              string (Char.ToLowerInvariant(path[0])) + path.Substring(1)
-              |> UMX.tag<LocalPath>
-            else
-              UMX.tag<LocalPath> path)
-          |> WorkspaceChosen.Projs
+          projects |> HashSet.map (UMX.untag >> projectPathKey) |> WorkspaceChosen.Projs
 
       transact (fun () -> workspacePaths.Value <- paths)
 
@@ -3190,8 +3189,10 @@ type AdaptiveState
         match limitToProjects with
         | None -> testProjects
         | Some specifiedProjects ->
-          let specifiedProjectsSet = specifiedProjects |> List.map Path.GetFullPath |> set
-          testProjects |> List.filter (_.ProjectFileName >> specifiedProjectsSet.Contains)
+          let specifiedProjectsSet = specifiedProjects |> List.map projectPathKey |> set
+
+          testProjects
+          |> List.filter (_.ProjectFileName >> projectPathKey >> specifiedProjectsSet.Contains)
 
       let testProjectBinaries = filteredTestProjects |> List.map _.TargetPath
 

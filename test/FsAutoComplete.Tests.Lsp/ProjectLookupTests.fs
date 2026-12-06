@@ -59,22 +59,25 @@ let tests workspaceLoader (factory: ISourceTextFactory) transparent =
           let before = Volatile.Read(&reads)
           let! single = state.GetProjectOptionsForFile shared
 
+          let relativeProject (path: string) = Path.GetRelativePath(root, path)
+          let expectedProject = relativeProject (string project)
+
           let projectOf options =
             options
             |> Result.defaultWith failtest
-            |> fun (p: CompilerProjectOption) -> Utils.normalizePath p.ProjectFileName
+            |> fun (p: CompilerProjectOption) -> relativeProject p.ProjectFileName
 
-          Expect.equal (projectOf single) project "The first project by name wins for a linked file"
+          Expect.equal (projectOf single) expectedProject "The first project by name wins for a linked file"
           Expect.equal (Volatile.Read(&reads)) before "Resolving one closed file does not materialize its source"
           let! mappings = state.GetFilesToProject()
 
           let selected =
             mappings
-            |> Array.map (fun (f, p) -> f, Utils.normalizePath p.ProjectFileName)
+            |> Array.map (fun (f, p) -> f, relativeProject p.ProjectFileName)
             |> Map.ofArray
 
-          Expect.equal selected[shared] project "Both views agree on the shared file's project"
-          Expect.equal selected[closed] project "The unopened sibling has a project"
+          Expect.equal selected[shared] expectedProject "Both views agree on the shared file's project"
+          Expect.equal selected[closed] expectedProject "The unopened sibling has a project"
           Expect.equal (Volatile.Read(&reads)) before "Enumerating projects does not read closed files"
 
           let overlay = "namespace SameProject\nmodule A =\n    let onlyInEditor = 42\n"
@@ -86,7 +89,7 @@ let tests workspaceLoader (factory: ISourceTextFactory) transparent =
           let! source = state.GetOpenFileSource shared
           Expect.equal (source |> Result.defaultWith failtest).String overlay "The editor text is visible"
           let! openOptions = state.GetProjectOptionsForFile shared
-          Expect.equal (projectOf openOptions) project "An unsaved edit preserves the linked project choice"
+          Expect.equal (projectOf openOptions) expectedProject "An unsaved edit preserves the linked project choice"
 
           let scriptText =
             "#load \"../DependentFileChecking/SameProject/A.fs\"\nlet result = SameProject.A.onlyInEditor\n"

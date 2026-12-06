@@ -2,6 +2,7 @@ module FsAutoComplete.Tests.TestExplorer
 
 open Expecto
 open Helpers
+open System
 open System.IO
 open FsAutoComplete.LspHelpers
 open System.Threading
@@ -271,6 +272,8 @@ let tests createServer =
                     Some
                       [
                         Path.Combine(__SOURCE_DIRECTORY__, "SampleTestProjects", "Nope", "Nope.fsproj")
+                        if not (OperatingSystem.IsWindows()) then
+                          Path.Combine(workspaceRoot, "vstest.xunit.runresults.fsproj")
                       ]
                   TestCaseFilter = None
                   AttachDebugger = false
@@ -293,19 +296,20 @@ let tests createServer =
 
             Workspace.build workspaceRoot
 
+            let project =
+              Path.Combine(workspaceRoot, "VSTest.XUnit.RunResults", "VSTest.XUnit.RunResults.fsproj")
+
+            let filterPath =
+              if OperatingSystem.IsWindows() && project[1] = ':' then
+                string (Char.ToUpperInvariant(project[0]))
+                + project.Substring(1).Replace('\\', '/')
+              else
+                project
+
             let! response =
               server.TestRunTests(
                 {
-                  LimitToProjects =
-                    Some
-                      [
-                        Path.Combine(
-                          __SOURCE_DIRECTORY__,
-                          "SampleTestProjects",
-                          "VSTest.XUnit.RunResults",
-                          "VSTest.XUnit.RunResults.fsproj"
-                        )
-                      ]
+                  LimitToProjects = Some [ filterPath ]
                   TestCaseFilter = None
                   AttachDebugger = false
                 }
