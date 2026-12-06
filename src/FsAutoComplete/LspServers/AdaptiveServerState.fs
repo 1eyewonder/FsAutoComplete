@@ -1780,11 +1780,14 @@ type AdaptiveState
 
   let allFilesToFSharpProjectOptions =
     asyncAVal {
-      let! allFSharpFilesAndProjectOptions = allFSharpFilesAndProjectOptions
+      let! projects = sourceFileToProjectOptions
+      let closed = projects |> AMap.map (fun _ options -> AsyncAVal.constant (Ok options))
+      // Open scripts derive their project options from the editor text, including unsaved #load directives.
+      let opened =
+        openFilesToChangesAndProjectOptions
+        |> AMap.map (fun _ fileAndOptions -> fileAndOptions |> AsyncAVal.mapSync (fun (_, options) _ -> options))
 
-      return
-        allFSharpFilesAndProjectOptions
-        |> AMapAsync.mapAsyncAVal (fun _filePath (options) _ctok -> AsyncAVal.constant options)
+      return AMap.union closed opened
     }
 
   let allFilesParsed =
@@ -1838,7 +1841,7 @@ type AdaptiveState
 
       return
         set
-        |> Array.choose (fun (k, (_, v)) ->
+        |> Array.choose (fun (k, v) ->
           v
           |> Result.bind (findProject k)
           |> Result.toOption
@@ -1858,7 +1861,7 @@ type AdaptiveState
         |> Array.map (AsyncAVal.forceAsync)
         |> Async.parallel75
 
-      let set = set |> Array.choose (snd >> Result.toOption)
+      let set = set |> Array.choose Result.toOption
 
       return set |> Array.collect (List.toArray)
     }
@@ -1873,7 +1876,7 @@ type AdaptiveState
       let! allFilesToFSharpProjectOptions = allFilesToFSharpProjectOptions
 
       match! allFilesToFSharpProjectOptions |> AMapAsync.tryFindA filePath with
-      | Some(_, projs) -> return projs
+      | Some projs -> return projs
       | None -> return Error $"Couldn't find project for {filePath}. Have you tried restoring your project/solution?"
     }
 

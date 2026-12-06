@@ -310,6 +310,12 @@ let lspTests toolsPath =
                   servers CodeLens.tests
                   servers documentSymbolTest
                   servers workspaceSymbolTest
+                  inParallelPhase (
+                    FsAutoComplete.Tests.Lsp.ProjectLookupTests.tests
+                      (fun () -> workspaceLoaderFactory toolsPath)
+                      sourceTextFactory
+                      useTransparentCompiler
+                  )
                   servers Completion.autocompleteTest
                   servers Completion.autoOpenTests
                   servers Completion.fullNameExternalAutocompleteTest
