@@ -425,29 +425,26 @@ type AdaptiveState
   /// <param name="rootPath">The root path</param>
   /// <returns></returns>
   let setDotnetRoot (checker: FSharpCompilerServiceChecker) (dotnetRoot: string) (rootPath: string option) =
-    let di = DirectoryInfo dotnetRoot
+    let binaryName =
+      if OperatingSystem.IsWindows() then
+        "dotnet.exe"
+      else
+        "dotnet"
 
-    if di.Exists then
-      let dotnetBinary =
-        if
-          System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(Runtime.InteropServices.OSPlatform.Windows)
-        then
-          FileInfo(Path.Combine(di.FullName, "dotnet.exe"))
-        else
-          FileInfo(Path.Combine(di.FullName, "dotnet"))
+    let configured = FileInfo dotnetRoot
 
-      if dotnetBinary.Exists then
-        checker.SetDotnetRoot(dotnetBinary, defaultArg rootPath System.Environment.CurrentDirectory |> DirectoryInfo)
+    let binary =
+      if
+        configured.Exists
+        && (configured.Name = "dotnet" || configured.Name = "dotnet.exe")
+      then
+        configured
+      else
+        FileInfo(Path.Combine(dotnetRoot, binaryName))
 
-    else
-      // if we were mistakenly given the path to a dotnet binary
-      // then use the parent directory as the dotnet root instead
-      let fi = FileInfo(di.FullName)
+    checker.SetDotnetRoot(binary, defaultArg rootPath System.Environment.CurrentDirectory |> DirectoryInfo)
 
-      if fi.Exists && (fi.Name = "dotnet" || fi.Name = "dotnet.exe") then
-        checker.SetDotnetRoot(fi, defaultArg rootPath System.Environment.CurrentDirectory |> DirectoryInfo)
-
-
+  let scriptSdkReferences = cval None
 
   // Syncs config changes to the mutable world
   do
@@ -459,18 +456,24 @@ type AdaptiveState
 
 
 
-      setDotnetRoot checker config.DotNetRoot rootPath)
+      setDotnetRoot checker config.DotNetRoot rootPath
+
+      // A workspace global.json can select different SDK references under the same configured dotnet root.
+      if scriptSdkReferences.Value <> checker.ScriptSdkReferences then
+        transact (fun () -> scriptSdkReferences.Value <- checker.ScriptSdkReferences))
     |> disposables.Add
 
 
 
-  let tfmConfig =
+  let scriptConfiguration =
     config
-    |> AVal.map (fun c ->
-      if c.UseSdkScripts then
-        FSIRefs.TFM.NetCore
+    |> AVal.map _.UseSdkScripts
+    |> AVal.bind (fun useSdk ->
+      if useSdk then
+        scriptSdkReferences
+        |> AVal.map (fun references -> FSIRefs.TFM.NetCore, references)
       else
-        FSIRefs.TFM.NetFx)
+        AVal.constant (FSIRefs.TFM.NetFx, None))
 
 
   let sendDiagnostics (uri: DocumentUri) (version: int option) (diags: Diagnostic[]) =
@@ -1748,7 +1751,7 @@ type AdaptiveState
       if Utils.isAScript (UMX.untag filePath) then
         asyncAVal {
           let! (checker: FSharpCompilerServiceChecker) = checker
-          and! tfmConfig = tfmConfig
+          and! tfmConfig, _ = scriptConfiguration
 
           let! projs =
             asyncResult {

@@ -131,8 +131,7 @@ type FSharpCompilerServiceChecker
 
   /// the root path to the dotnet sdk installations, eg /usr/local/share/dotnet
   let mutable sdkRoot: DirectoryInfo option = None
-  let mutable sdkFsharpCore: FileInfo option = None
-  let mutable sdkFsiAuxLib: FileInfo option = None
+  let mutable scriptSdkReferences: (string * string) option = None
 
   /// additional arguments that are added to typechecking of scripts
   let mutable fsiAdditionalArguments = Array.empty
@@ -144,10 +143,9 @@ type FSharpCompilerServiceChecker
   let scriptTypecheckRequirementsChanged = Event<_>()
 
   let fixupFsharpCoreAndFSIPathsForSnapshot (snapshot: FSharpProjectSnapshot) =
-    match sdkFsharpCore, sdkFsiAuxLib with
-    | None, _
-    | _, None -> snapshot
-    | Some fsc, Some fsi ->
+    match scriptSdkReferences with
+    | None -> snapshot
+    | Some(fsc, fsi) ->
       let _toReplace, otherOpts =
         snapshot.OtherOptions
         |> List.partition (fun opt ->
@@ -160,7 +158,7 @@ type FSharpCompilerServiceChecker
         snapshot.ProjectId,
         snapshot.SourceFiles,
         snapshot.ReferencesOnDisk,
-        List.append otherOpts [ $"-r:%s{fsc.FullName}"; $"-r:%s{fsi.FullName}" ],
+        List.append otherOpts [ $"-r:%s{fsc}"; $"-r:%s{fsi}" ],
         snapshot.ReferencedProjects,
         snapshot.IsIncompleteTypeCheckEnvironment,
         snapshot.UseScriptResolutionRules,
@@ -171,10 +169,9 @@ type FSharpCompilerServiceChecker
       )
 
   let fixupFsharpCoreAndFSIPathsForOptions (p: FSharpProjectOptions) =
-    match sdkFsharpCore, sdkFsiAuxLib with
-    | None, _
-    | _, None -> p
-    | Some fsc, Some fsi ->
+    match scriptSdkReferences with
+    | None -> p
+    | Some(fsc, fsi) ->
       let _toReplace, otherOpts =
         p.OtherOptions
         |> Array.partition (fun opt ->
@@ -182,7 +179,7 @@ type FSharpCompilerServiceChecker
           || opt.EndsWith("FSharp.Compiler.Interactive.Settings.dll", StringComparison.Ordinal))
 
       { p with
-          OtherOptions = Array.append otherOpts [| $"-r:%s{fsc.FullName}"; $"-r:%s{fsi.FullName}" |]
+          OtherOptions = Array.append otherOpts [| $"-r:%s{fsc}"; $"-r:%s{fsi}" |]
       }
 
 
@@ -769,32 +766,44 @@ type FSharpCompilerServiceChecker
 
 
   member __.SetDotnetRoot(dotnetBinary: FileInfo, cwd: DirectoryInfo) =
-    match Ionide.ProjInfo.SdkDiscovery.versionAt cwd dotnetBinary with
-    | Ok sdkVersion ->
+    let sdk =
+      if dotnetBinary.Exists then
+        try
+          Ionide.ProjInfo.SdkDiscovery.versionAt cwd dotnetBinary
+          |> Result.toOption
+          |> Option.bind (fun version ->
+            Ionide.ProjInfo.SdkDiscovery.sdks dotnetBinary
+            |> Array.tryFind (fun sdk -> sdk.Version = version))
+        with ex ->
+          // SDK discovery throws if dotnet --version cannot satisfy the workspace pin.
+          optsLogger.warn (
+            Log.setMessage "Could not resolve the workspace SDK for script references"
+            >> Log.addExn ex
+          )
 
-      let sdks = Ionide.ProjInfo.SdkDiscovery.sdks dotnetBinary
+          None
+      else
+        None
 
-      match sdks |> Array.tryFind (fun sdk -> sdk.Version = sdkVersion) with
-      | Some sdk ->
-        sdkRoot <- Some sdk.Path
-        let fsharpDir = Path.Combine(sdk.Path.FullName, "FSharp")
-        let dll = Path.Combine(fsharpDir, "FSharp.Core.dll")
-        let fi = FileInfo(dll)
+    sdkRoot <- sdk |> Option.map _.Path
 
-        if fi.Exists then
-          sdkFsharpCore <- Some fi
+    let references =
+      sdkRoot
+      |> Option.bind (fun root ->
+        let fsharpDir = Path.Combine(root.FullName, "FSharp")
+        let core = Path.Combine(fsharpDir, "FSharp.Core.dll")
+        let settings = Path.Combine(fsharpDir, "FSharp.Compiler.Interactive.Settings.dll")
 
-        let dll = Path.Combine(fsharpDir, "FSharp.Compiler.Interactive.Settings.dll")
-        let fi = FileInfo(dll)
+        if File.Exists core && File.Exists settings then
+          Some(core, settings)
+        else
+          None)
 
-        if fi.Exists then
-          sdkFsiAuxLib <- Some fi
-
-      | None -> ()
-
+    if scriptSdkReferences <> references then
+      scriptSdkReferences <- references
       scriptTypecheckRequirementsChanged.Trigger()
-    | Error _ -> ()
 
+  member __.ScriptSdkReferences = scriptSdkReferences
 
   member __.GetDotnetRoot() = sdkRoot
 

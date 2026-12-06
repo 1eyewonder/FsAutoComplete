@@ -127,5 +127,6 @@ type FSharpCompilerServiceChecker =
   //     Async<NavigationTopLevelDeclaration array>
 
   member SetDotnetRoot: dotnetBinary: FileInfo * cwd: DirectoryInfo -> unit
+  member ScriptSdkReferences: (string * string) option
   member GetDotnetRoot: unit -> DirectoryInfo option
   member SetFSIAdditionalArguments: args: string array -> unit
