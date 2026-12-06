@@ -250,10 +250,28 @@ type AdaptiveState
   let rootPath = cval<string option> None
 
   let checker =
+    // The adaptive map serializes evaluation. Keep only the current checker and compare array-valued settings by content.
+    let mutable current = None
+
     config
     |> AVal.map (fun c ->
-      c.EnableAnalyzers, c.Fsac.CachedTypeCheckCount, c.Fsac.ParallelReferenceResolution, useTransparentCompiler)
-    |> AVal.map (FSharpCompilerServiceChecker)
+      let constructorArgs =
+        c.EnableAnalyzers, c.Fsac.CachedTypeCheckCount, c.Fsac.ParallelReferenceResolution, useTransparentCompiler
+
+      let settings =
+        constructorArgs, (c.FSICompilerToolLocations, c.FSIExtraSharedParameters, c.DotNetRoot)
+
+      match current with
+      | Some(previous, checker) when previous = settings -> checker
+      | _ ->
+        // Existing script options depend on checker identity when the FSI arguments or SDK change.
+        let analyzers, cacheSize, parallelReferences, transparent = constructorArgs
+
+        let checker =
+          FSharpCompilerServiceChecker(analyzers, cacheSize, parallelReferences, transparent)
+
+        current <- Some(settings, checker)
+        checker)
 
   let configChanges =
     aval {

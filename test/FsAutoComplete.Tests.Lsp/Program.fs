@@ -307,6 +307,12 @@ let lspTests toolsPath =
                       sourceTextFactory
                       useTransparentCompiler
                   )
+                  inSequentialPhase (
+                    FsAutoComplete.Tests.Lsp.CheckerConfigTests.tests
+                      (fun () -> workspaceLoaderFactory toolsPath)
+                      sourceTextFactory
+                      useTransparentCompiler
+                  )
                   servers initTests
                   servers closeTests
 
