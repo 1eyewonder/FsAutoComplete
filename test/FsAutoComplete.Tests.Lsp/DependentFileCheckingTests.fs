@@ -62,6 +62,17 @@ let private overlappingSaves () =
   testList
     "Overlapping saves"
     [
+      testCase "Default save concurrency respects the compiler and available check workers" (fun () ->
+        let limit = DependentCheckConcurrency.resolve
+        Expect.equal (limit false 18 null) 2 "Bound BackgroundCompiler peak memory"
+        Expect.equal (limit true 18 null) 18 "Keep TransparentCompiler's existing parallelism"
+        Expect.equal (limit false 1 null) 1 "Respect the available check budget on a small host"
+        Expect.equal (limit true 1 null) 1 "Keep a single worker available on a small host"
+        Expect.equal (limit false 18 "0") 2 "A nonpositive override uses the measured default"
+        Expect.equal (limit true 18 "invalid") 18 "An invalid override uses the compiler default"
+        Expect.equal (limit false 18 "4") 4 "An explicit study limit overrides the default"
+        Expect.equal (limit true 18 "4") 4 "The override also applies to TransparentCompiler")
+
       testCase "A late save cannot supersede a newer completed check" (fun () ->
         let admission = DependentCheckAdmission()
         use earlier = beginSave admission "A.fs"

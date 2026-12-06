@@ -555,19 +555,19 @@ type AdaptiveState
 
   let dependentCheckAdmission = DependentCheckAdmission()
 
+  let typecheckLimit =
+    Math.Max(1.0, Math.Floor(float Environment.ProcessorCount * 0.75)) |> int
+
   let dependentCheckSlots =
-    let maxConcurrent =
-      match Int32.TryParse(Environment.GetEnvironmentVariable "FSAC_DEPENDENT_CHECK_CONCURRENCY") with
-      | true, value when value > 0 -> value
-      | _ -> 2
+    let limit =
+      DependentCheckConcurrency.resolve
+        useTransparentCompiler
+        typecheckLimit
+        (Environment.GetEnvironmentVariable "FSAC_DEPENDENT_CHECK_CONCURRENCY")
 
-    new SemaphoreSlim(maxConcurrent, maxConcurrent)
+    new SemaphoreSlim(limit, limit)
 
-  let typecheckLocker =
-    let maxConcurrency =
-      Math.Max(1.0, Math.Floor(float System.Environment.ProcessorCount * 0.75)) |> int
-
-    new SemaphoreSlim(maxConcurrency, maxConcurrency)
+  let typecheckLocker = new SemaphoreSlim(typecheckLimit, typecheckLimit)
 
   let builtInCompilerAnalyzers config (file: VolatileFile) (tyRes: ParseAndCheckResults) =
     let filePath = file.FileName

@@ -6,6 +6,13 @@ open System.Threading
 open System.Threading.Tasks
 open FsAutoComplete.Logging
 
+module internal DependentCheckConcurrency =
+  let resolve useTransparentCompiler typecheckLimit (configured: string) =
+    match Int32.TryParse(configured) with
+    | true, value when value > 0 -> value
+    | _ when useTransparentCompiler -> typecheckLimit
+    | _ -> min 2 typecheckLimit
+
 type internal DependentCheckBatch =
   inherit IDisposable
 
