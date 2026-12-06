@@ -343,6 +343,7 @@ let lspTests toolsPath =
                   servers DetectUnitTests.tests
                   servers XmlDocumentationGeneration.tests
                   servers InlayHintTests.tests
+                  servers DocumentChangesTests.serverTests
                   servers DependentFileChecking.tests
                   inSequentialPhase (
                     DependentFileChecking.sourceCommitOrder
@@ -387,6 +388,7 @@ let generalTests =
       testCase "test host uses target runtime" (fun _ ->
         Expect.equal Environment.Version.Major expectedRuntimeMajor "Test host runtime must match the target framework")
       testList (nameof (Utils)) [ Utils.Tests.Utils.tests; Utils.Tests.TextEdit.tests ]
+      DocumentChangesTests.tests
       SharedProgressReporterTests.tests
       InlayHintTests.explicitTypeInfoTests sourceTextFactory
       FindReferences.tryFixupRangeTests sourceTextFactory

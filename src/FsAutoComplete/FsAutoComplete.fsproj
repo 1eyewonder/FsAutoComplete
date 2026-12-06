@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -36,8 +36,10 @@
     <Compile Include="LspServers\ProjectWorkspace.fsi" />
     <Compile Include="LspServers\ProjectWorkspace.fs" />
     <Compile Include="LspServers/Common.fs" />
-    <InternalsVisibleTo Include="FsAutoComplete.Tests.Lsp" />
     <Compile Include="LspServers/DependentCheckAdmission.fs" />
+    <InternalsVisibleTo Include="benchmarks" />
+    <InternalsVisibleTo Include="FsAutoComplete.Tests.Lsp" />
+    <Compile Include="LspServers/DocumentChanges.fs" />
     <Compile Include="LspServers/AdaptiveServerState.fsi" />
     <Compile Include="LspServers/AdaptiveServerState.fs" />
     <Compile Include="LspServers/FantomasReporting.fs" />

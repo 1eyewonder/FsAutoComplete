@@ -1236,14 +1236,6 @@ type AdaptiveState
 
   let textChangesReadOnly = textChanges |> AMap.map (fun _ x -> x :> aset<_>)
 
-  let logTextChange (v: VolatileFile) =
-    logger.debug (
-      Log.setMessage "TextChanged for file : {fileName} {touched} {version}"
-      >> Log.addContextDestructured "fileName" v.FileName
-      >> Log.addContextDestructured "touched" v.LastTouched
-      >> Log.addContextDestructured "version" v.Version
-    )
-
   let openFilesWithChanges: amap<_, aval<VolatileFile>> =
     openFilesReadOnly
     |> AMap.map (fun filePath file ->
@@ -1253,55 +1245,7 @@ type AdaptiveState
 
         match changes with
         | None -> return file
-        | Some c ->
-          let! ps = c |> ASet.toAVal
-
-          let changes =
-            ps
-            |> Seq.sortBy (fun (x, _) -> x.TextDocument.Version)
-            |> Seq.collect (fun (p, touched) ->
-              p.ContentChanges |> Array.map (fun x -> x, p.TextDocument.Version, touched))
-
-          let file =
-            (file, changes)
-            ||> Seq.fold (fun text (change, version, touched) ->
-              match change with
-              | U2.C2 change -> // replace entire content
-                VolatileFile.Create(sourceTextFactory.Create(filePath, change.Text), version, touched)
-              | U2.C1 change ->
-                // replace just this slice
-                let fcsRangeToReplace = protocolRangeToRange (UMX.untag filePath) change.Range
-
-                try
-                  match text.Source.ModifyText(fcsRangeToReplace, change.Text) with
-                  | Ok text -> VolatileFile.Create(text, version, touched)
-
-                  | Error message ->
-                    logger.error (
-                      Log.setMessage
-                        "Error applying {change} to document {file} for version {version} - {range} : {message} "
-                      >> Log.addContextDestructured "file" filePath
-                      >> Log.addContextDestructured "version" version
-                      >> Log.addContextDestructured "message" message
-                      >> Log.addContextDestructured "range" fcsRangeToReplace
-                      >> Log.addContextDestructured "change" change
-                    )
-
-                    text
-                with e ->
-                  logger.error (
-                    Log.setMessage "Error applying {change} to document {file} for version {version} - {range}"
-                    >> Log.addContextDestructured "file" filePath
-                    >> Log.addContextDestructured "range" fcsRangeToReplace
-                    >> Log.addContextDestructured "version" version
-                    >> Log.addContextDestructured "change" change
-                    >> Log.addExn e
-                  )
-
-                  text)
-
-          logTextChange file
-          return file
+        | Some changes -> return! DocumentChanges.observe sourceTextFactory file changes
       })
 
   let projectOptions =
