@@ -2920,7 +2920,29 @@ type AdaptiveState
 
   member x.WorkspacePaths
     with get () = AVal.force workspacePaths
-    and set v = transact (fun () -> workspacePaths.Value <- v)
+    and set value =
+      let paths =
+        match value with
+        | WorkspaceChosen.NotChosen -> WorkspaceChosen.NotChosen
+        | WorkspaceChosen.Projs projects ->
+          // MSBuild returns project references with native separators. Use the same keys for editor-supplied roots.
+          projects
+          |> HashSet.map (fun file ->
+            let path = Path.GetFullPath(UMX.untag file)
+            // File URIs with an escaped drive colon decode to a lowercase drive letter in FSAC.
+            if
+              OperatingSystem.IsWindows()
+              && path.Length > 1
+              && path[1] = ':'
+              && Char.IsUpper(path[0])
+            then
+              string (Char.ToLowerInvariant(path[0])) + path.Substring(1)
+              |> UMX.tag<LocalPath>
+            else
+              UMX.tag<LocalPath> path)
+          |> WorkspaceChosen.Projs
+
+      transact (fun () -> workspacePaths.Value <- paths)
 
   member x.DiagnosticCollections = diagnosticCollections
 

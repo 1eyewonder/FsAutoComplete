@@ -301,6 +301,12 @@ let lspTests toolsPath =
               let compilerTests =
                 [
                   inSequentialPhase (Templates.tests ())
+                  inParallelPhase (
+                    FsAutoComplete.Tests.Lsp.WorkspaceProjectPathTests.tests
+                      (fun () -> workspaceLoaderFactory toolsPath)
+                      sourceTextFactory
+                      useTransparentCompiler
+                  )
                   servers initTests
                   servers closeTests
 
