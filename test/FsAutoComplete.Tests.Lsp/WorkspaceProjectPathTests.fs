@@ -15,6 +15,69 @@ open Ionide.ProjInfo
 
 let private physical path = Path.GetFullPath(path: string)
 
+let private checkSourceFileIndex (projects: Types.ProjectOptions list) =
+  let find name =
+    projects
+    |> List.find (fun p -> Path.GetFileNameWithoutExtension p.ProjectFileName = name)
+
+  let a, b = find "A", find "B"
+  let shared = Path.Combine(Path.GetDirectoryName a.ProjectFileName, "MyModule1.fs")
+
+  let loaded (options: Types.ProjectOptions) : LoadedProject =
+    {
+      ProjectOptions = options
+      LanguageVersion = FCSPatches.LanguageVersionShim.fromOtherOptions options.OtherOptions
+      FSharpProjectCompilerOptions = AVal.custom (fun _ -> failtest "Indexing forced a compiler snapshot")
+    }
+
+  let key = Utils.normalizePath
+  let bKey = key b.ProjectFileName
+  let roots = cmap [ key a.ProjectFileName, loaded a; bKey, loaded b ]
+  let index = SourceFileIndex.create roots
+
+  let check expected =
+    let contexts =
+      (AMap.force index).[key shared]
+      |> List.map _.ProjectOptions
+      |> List.sortBy _.ProjectFileName
+
+    Expect.equal contexts expected "Linked file exposes the latest full project options"
+
+  let replace p = transact (fun () -> roots[bKey] <- loaded p)
+
+  let linked =
+    { b with
+        SourceFiles = shared :: b.SourceFiles
+    }
+
+  check [ a ]
+  replace linked
+  check [ a; linked ]
+
+  let metadata =
+    { linked with
+        AllProperties = linked.AllProperties.Add("IndexTestProperty", Set.singleton "changed")
+    }
+
+  replace metadata
+  check [ a; metadata ]
+
+  let defined =
+    { metadata with
+        OtherOptions = "--define:INDEX_TEST" :: metadata.OtherOptions
+    }
+
+  replace defined
+  check [ a; defined ]
+  replace b
+  check [ a ]
+  replace linked
+  check [ a; linked ]
+  transact (fun () -> roots.Remove bKey |> ignore)
+  check [ a ]
+  replace linked
+  check [ a; linked ]
+
 type private LoadReport =
   {
     Requested: string list
@@ -165,6 +228,7 @@ let tests createLoader sourceTextFactory transparent =
       Expect.equal (sourceContexts |> List.map snd |> Set.ofList) fixtureSet "All five fixture sources were returned"
       Expect.isEmpty report.Failed "A direct and transitive reference can share the same project instance"
       Expect.equal contexts.Length expectedProjects.Count "Each project/TFM is returned once"
+      checkSourceFileIndex report.Returned
 
       let expectedSources =
         fixtureFiles

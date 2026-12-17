@@ -48,6 +48,9 @@ type LoadedProject =
   override Equals: other: obj -> bool
   member ProjectFileName: string
 
+module internal SourceFileIndex =
+  val create: projects: amap<string<LocalPath>, LoadedProject> -> amap<string<LocalPath>, LoadedProject list>
+
 module internal AnalyzerProjects =
   val observe: projects: amap<string<LocalPath>, LoadedProject> -> aval<LoadedProject list>
 
